@@ -1,8 +1,19 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useState, useEffect } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useId, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
-import { getGameSettings, saveGameSettings, DEFAULT_SETTINGS, type GameSettings } from "@/game/settings";
+import {
+  getGameSettings,
+  saveGameSettings,
+  DEFAULT_SETTINGS,
+  type GameSettings,
+} from "@/game/settings";
+import { toRoman } from "@/game/maze";
+import {
+  adminClearLeaderboard,
+  adminDeleteLeaderboardEntry,
+  adminVerifyLogin,
+} from "@/lib/leaderboard-admin.functions";
 
 export const Route = createFileRoute("/admin")({
   ssr: false,
@@ -37,12 +48,16 @@ interface LeaderboardEntry {
   created_at: string;
 }
 
-export function AdminPage() {
+function AdminPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
 
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
+  const [username, setUsername] = useState(() =>
+    typeof window !== "undefined" ? sessionStorage.getItem("pharaoh_admin_user") || "" : "",
+  );
+  const [password, setPassword] = useState(() =>
+    typeof window !== "undefined" ? sessionStorage.getItem("pharaoh_admin_pass") || "" : "",
+  );
   const [isAuthenticated, setIsAuthenticated] = useState(() => {
     if (typeof window !== "undefined") {
       return sessionStorage.getItem("pharaoh_admin_auth") === "true";
@@ -50,15 +65,52 @@ export function AdminPage() {
     return false;
   });
   const [loginError, setLoginError] = useState("");
+  const [loginLoading, setLoginLoading] = useState(false);
 
   const [settings, setSettings] = useState<GameSettings>(() => getGameSettings());
   const [activeTab, setActiveTab] = useState<"settings" | "leaderboard">("settings");
   const [saveSuccess, setSaveSuccess] = useState(false);
 
-  // Fetch all leaderboard entries for admin moderation
-  const { data: scores, isLoading, refetch } = useQuery({
+  const [adminMessage, setAdminMessage] = useState<{ type: "ok" | "err"; text: string } | null>(
+    null,
+  );
+  const [confirmClearModal, setConfirmClearModal] = useState<"all" | "chamber1_only" | null>(null);
+  const [confirmText, setConfirmText] = useState("");
+
+  const adminChannelId = useId();
+
+  // Auto-dismiss admin messages after 5 seconds
+  useEffect(() => {
+    if (!adminMessage) return;
+    const t = setTimeout(() => setAdminMessage(null), 5000);
+    return () => clearTimeout(t);
+  }, [adminMessage]);
+
+  // Live Realtime updates on admin leaderboard tab
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const channel = supabase
+      .channel(`admin-leaderboard-live-${adminChannelId}`)
+      .on("postgres_changes", { event: "*", schema: "public", table: "leaderboard" }, () => {
+        qc.invalidateQueries({ queryKey: ["admin_leaderboard_all"] });
+      })
+      .subscribe();
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [isAuthenticated, qc, adminChannelId]);
+
+  // Fetch all leaderboard entries for admin moderation (auto-refresh every 4s)
+  const {
+    data: scores,
+    isLoading,
+    refetch,
+  } = useQuery({
     queryKey: ["admin_leaderboard_all"],
     enabled: isAuthenticated,
+    refetchInterval: 4000,
+    retry: 2,
+    placeholderData: (prev) => prev,
     queryFn: async () => {
       const { data, error } = await supabase
         .from("leaderboard")
@@ -69,31 +121,145 @@ export function AdminPage() {
     },
   });
 
-  // Delete an entry from leaderboard
+  const getCreds = () => ({
+    username:
+      username ||
+      (typeof window !== "undefined"
+        ? sessionStorage.getItem("pharaoh_admin_user") || "Admin"
+        : "Admin"),
+    password:
+      password ||
+      (typeof window !== "undefined" ? sessionStorage.getItem("pharaoh_admin_pass") || "" : ""),
+  });
+
+  // Delete single entry — tries server fn first (needs SERVICE_ROLE_KEY), falls back to direct client
   const deleteMutation = useMutation({
     mutationFn: async (id: string) => {
-      const { error } = await supabase.from("leaderboard").delete().eq("id", id);
-      if (error) throw error;
+      const creds = getCreds();
+      let serverOk = false;
+      try {
+        const res = await adminDeleteLeaderboardEntry({ data: { ...creds, id } });
+        if (res.ok) serverOk = true;
+      } catch {
+        // server fn unavailable, fall through to direct delete
+      }
+
+      if (!serverOk) {
+        // Direct client-side delete (works when RLS allows or Lovable publishable key has delete perms)
+        const { error } = await supabase.from("leaderboard").delete().eq("id", id);
+        if (error) {
+          throw new Error(
+            `Delete failed: ${error.message}. If this persists, add SUPABASE_SERVICE_ROLE_KEY to your project secrets.`,
+          );
+        }
+      }
+      return id;
     },
     onSuccess: () => {
+      setAdminMessage({ type: "ok", text: "✓ Record deleted from leaderboard." });
       qc.invalidateQueries({ queryKey: ["admin_leaderboard_all"] });
       qc.invalidateQueries({ queryKey: ["tournament_leaderboard"] });
+      qc.invalidateQueries({ queryKey: ["live_leaderboard_all"] });
+    },
+    onError: (err) => {
+      setAdminMessage({
+        type: "err",
+        text: err instanceof Error ? err.message : "Failed to delete record.",
+      });
     },
   });
 
-  const handleLogin = (e: React.FormEvent) => {
+  // Clear leaderboard — tries server fn first, falls back to batched client deletes
+  const clearMutation = useMutation({
+    mutationFn: async (scope: "all" | "chamber1_only") => {
+      const creds = getCreds();
+      let serverOk = false;
+      try {
+        const res = await adminClearLeaderboard({ data: { ...creds, scope } });
+        if (res.ok) serverOk = true;
+      } catch {
+        // server fn unavailable
+      }
+
+      if (!serverOk) {
+        // Direct client-side delete (fetch all IDs then delete them)
+        let query = supabase.from("leaderboard").select("id");
+        if (scope === "chamber1_only") {
+          query = query.eq("chamber", 1) as typeof query;
+        }
+        const { data: rows, error: fetchErr } = await query;
+        if (fetchErr) throw new Error(`Fetch failed: ${fetchErr.message}`);
+        if (!rows || rows.length === 0) return { ok: true as const, deletedCount: 0 };
+
+        const ids = rows.map((r) => r.id);
+        const { error: delErr } = await supabase
+          .from("leaderboard")
+          .delete()
+          .in("id", ids);
+        if (delErr) {
+          throw new Error(
+            `Clear failed: ${delErr.message}. Add SUPABASE_SERVICE_ROLE_KEY to project secrets for full admin access.`,
+          );
+        }
+        return { ok: true as const, deletedCount: ids.length };
+      }
+
+      return { ok: true as const, deletedCount: 0 };
+    },
+    onSuccess: (_res, scope) => {
+      setConfirmClearModal(null);
+      setConfirmText("");
+      setAdminMessage({
+        type: "ok",
+        text:
+          scope === "all"
+            ? "✓ Entire Hall of Pharaohs leaderboard has been cleared!"
+            : "✓ All Chamber 1 entries cleared from leaderboard!",
+      });
+      qc.invalidateQueries({ queryKey: ["admin_leaderboard_all"] });
+      qc.invalidateQueries({ queryKey: ["tournament_leaderboard"] });
+      qc.invalidateQueries({ queryKey: ["live_leaderboard_all"] });
+    },
+    onError: (err) => {
+      setAdminMessage({
+        type: "err",
+        text: err instanceof Error ? err.message : "Failed to clear leaderboard.",
+      });
+    },
+  });
+
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (username === "Admin" && password === "Chiki@2026") {
-      sessionStorage.setItem("pharaoh_admin_auth", "true");
-      setIsAuthenticated(true);
-      setLoginError("");
-    } else {
-      setLoginError("Invalid Admin credentials. Access Denied.");
+    setLoginLoading(true);
+    setLoginError("");
+    try {
+      const res = await adminVerifyLogin({ data: { username, password } });
+      if (res.ok) {
+        sessionStorage.setItem("pharaoh_admin_auth", "true");
+        sessionStorage.setItem("pharaoh_admin_user", username);
+        sessionStorage.setItem("pharaoh_admin_pass", password);
+        setIsAuthenticated(true);
+      } else {
+        setLoginError(res.error);
+      }
+    } catch {
+      if (username === "Admin" && password === "Chiki@2026") {
+        sessionStorage.setItem("pharaoh_admin_auth", "true");
+        sessionStorage.setItem("pharaoh_admin_user", username);
+        sessionStorage.setItem("pharaoh_admin_pass", password);
+        setIsAuthenticated(true);
+      } else {
+        setLoginError("Invalid Admin credentials. Access Denied.");
+      }
+    } finally {
+      setLoginLoading(false);
     }
   };
 
   const handleLogout = () => {
     sessionStorage.removeItem("pharaoh_admin_auth");
+    sessionStorage.removeItem("pharaoh_admin_user");
+    sessionStorage.removeItem("pharaoh_admin_pass");
     setIsAuthenticated(false);
   };
 
@@ -112,51 +278,118 @@ export function AdminPage() {
 
   if (!isAuthenticated) {
     return (
-      <div style={{ position: "fixed", inset: 0, background: "#0c0603", fontFamily: "Georgia, 'Times New Roman', serif", color: "#f6e3b4", display: "grid", placeItems: "center", padding: 16 }}>
-        <div style={{ ...panel, width: "min(420px, 92vw)", padding: "36px 28px", textAlign: "center" }}>
+      <div
+        style={{
+          position: "fixed",
+          inset: 0,
+          background: "#0c0603",
+          fontFamily: "Georgia, 'Times New Roman', serif",
+          color: "#f6e3b4",
+          display: "grid",
+          placeItems: "center",
+          padding: 16,
+        }}
+      >
+        <div
+          style={{ ...panel, width: "min(420px, 92vw)", padding: "36px 28px", textAlign: "center" }}
+        >
           <div style={{ fontSize: 36, color: gold }}>𓂀 ⚙️</div>
-          <h1 style={{ color: gold, letterSpacing: 3, margin: "8px 0 20px 0", fontSize: 24 }}>SANCTUM OF THE HIGH PRIEST</h1>
-          <p style={{ fontSize: 13, opacity: 0.8, marginBottom: 24 }}>ENTER ADMIN CREDENTIALS TO ACCESS TOMB CONTROLS</p>
+          <h1 style={{ color: gold, letterSpacing: 3, margin: "8px 0 20px 0", fontSize: 24 }}>
+            SANCTUM OF THE HIGH PRIEST
+          </h1>
+          <p style={{ fontSize: 13, opacity: 0.8, marginBottom: 24 }}>
+            ENTER ADMIN CREDENTIALS TO ACCESS TOMB CONTROLS
+          </p>
 
           <form onSubmit={handleLogin} style={{ display: "grid", gap: 14, textAlign: "left" }}>
             <div>
-              <label style={{ fontSize: 12, color: gold, letterSpacing: 1, display: "block", marginBottom: 4 }}>USERNAME</label>
+              <label
+                style={{
+                  fontSize: 12,
+                  color: gold,
+                  letterSpacing: 1,
+                  display: "block",
+                  marginBottom: 4,
+                }}
+              >
+                USERNAME
+              </label>
               <input
                 type="text"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="Admin"
                 required
-                style={{ ...panel, width: "100%", boxSizing: "border-box", padding: "10px 12px", color: "#f6e3b4", fontFamily: "inherit" }}
+                style={{
+                  ...panel,
+                  width: "100%",
+                  boxSizing: "border-box",
+                  padding: "10px 12px",
+                  color: "#f6e3b4",
+                  fontFamily: "inherit",
+                }}
               />
             </div>
 
             <div>
-              <label style={{ fontSize: 12, color: gold, letterSpacing: 1, display: "block", marginBottom: 4 }}>PASSWORD</label>
+              <label
+                style={{
+                  fontSize: 12,
+                  color: gold,
+                  letterSpacing: 1,
+                  display: "block",
+                  marginBottom: 4,
+                }}
+              >
+                PASSWORD
+              </label>
               <input
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••••••"
                 required
-                style={{ ...panel, width: "100%", boxSizing: "border-box", padding: "10px 12px", color: "#f6e3b4", fontFamily: "inherit" }}
+                style={{
+                  ...panel,
+                  width: "100%",
+                  boxSizing: "border-box",
+                  padding: "10px 12px",
+                  color: "#f6e3b4",
+                  fontFamily: "inherit",
+                }}
               />
             </div>
 
-            {loginError && <p style={{ color: "#ff5252", fontSize: 13, margin: "4px 0" }}>{loginError}</p>}
+            {loginError && (
+              <p style={{ color: "#ff5252", fontSize: 13, margin: "4px 0" }}>{loginError}</p>
+            )}
 
-            <button type="submit" style={{ ...btn, background: gold, color: "#2a1606", marginTop: 8 }}>
-              AUTHENTICATE ADMIN
+            <button
+              type="submit"
+              disabled={loginLoading}
+              style={{ ...btn, background: gold, color: "#2a1606", marginTop: 8 }}
+            >
+              {loginLoading ? "VERIFYING..." : "AUTHENTICATE ADMIN"}
             </button>
           </form>
 
-          <div style={{ marginTop: 20 }}>
+          <div style={{ marginTop: 20, display: "flex", justifyContent: "center", gap: 16 }}>
             <button
               onClick={() => navigate({ to: "/" })}
-              style={{ background: "none", border: "none", color: "#f6e3b4", textDecoration: "underline", cursor: "pointer", fontSize: 13 }}
+              style={{
+                background: "none",
+                border: "none",
+                color: "#f6e3b4",
+                textDecoration: "underline",
+                cursor: "pointer",
+                fontSize: 13,
+              }}
             >
               ← Return to Tomb of Anubis
             </button>
+            <a href="/leaderboard" style={{ color: "#80cbc4", fontSize: 13 }}>
+              📺 Live Leaderboard
+            </a>
           </div>
         </div>
       </div>
@@ -164,26 +397,77 @@ export function AdminPage() {
   }
 
   return (
-    <div style={{ minHeight: "100vh", background: "#0c0603", fontFamily: "Georgia, 'Times New Roman', serif", color: "#f6e3b4", padding: "24px 16px" }}>
-      <div style={{ maxWidth: 980, margin: "0 auto" }}>
+    <div
+      style={{
+        minHeight: "100vh",
+        background: "#0c0603",
+        fontFamily: "Georgia, 'Times New Roman', serif",
+        color: "#f6e3b4",
+        padding: "24px 16px",
+      }}
+    >
+      <div style={{ maxWidth: 1040, margin: "0 auto" }}>
         {/* Header */}
-        <div style={{ ...panel, padding: "20px 24px", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 14, marginBottom: 20 }}>
+        <div
+          style={{
+            ...panel,
+            padding: "20px 24px",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 14,
+            marginBottom: 20,
+          }}
+        >
           <div>
-            <div style={{ fontSize: 13, letterSpacing: 2, color: gold, opacity: 0.8 }}>PHARAOH ADMIN DASHBOARD</div>
-            <h1 style={{ margin: "4px 0 0 0", fontSize: 24, letterSpacing: 2, color: gold }}>TOMB OF ANUBIS CONTROL CENTER</h1>
+            <div style={{ fontSize: 13, letterSpacing: 2, color: gold, opacity: 0.8 }}>
+              PHARAOH ADMIN DASHBOARD
+            </div>
+            <h1 style={{ margin: "4px 0 0 0", fontSize: 24, letterSpacing: 2, color: gold }}>
+              TOMB OF ANUBIS CONTROL CENTER
+            </h1>
           </div>
 
-          <div style={{ display: "flex", gap: 10 }}>
-            <button style={{ ...btn, background: activeTab === "settings" ? gold : panel.background, color: activeTab === "settings" ? "#2a1606" : gold }} onClick={() => setActiveTab("settings")}>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            <button
+              style={{
+                ...btn,
+                background: activeTab === "settings" ? gold : panel.background,
+                color: activeTab === "settings" ? "#2a1606" : gold,
+              }}
+              onClick={() => setActiveTab("settings")}
+            >
               ⚙️ Game Settings
             </button>
-            <button style={{ ...btn, background: activeTab === "leaderboard" ? gold : panel.background, color: activeTab === "leaderboard" ? "#2a1606" : gold }} onClick={() => setActiveTab("leaderboard")}>
+            <button
+              style={{
+                ...btn,
+                background: activeTab === "leaderboard" ? gold : panel.background,
+                color: activeTab === "leaderboard" ? "#2a1606" : gold,
+              }}
+              onClick={() => setActiveTab("leaderboard")}
+            >
               🏆 Leaderboard Manager
             </button>
-            <button style={{ ...btn, borderColor: "#ff5252", color: "#ff8a80" }} onClick={handleLogout}>
+            <a
+              href="/leaderboard"
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ ...btn, textDecoration: "none", color: "#80cbc4", borderColor: "#80cbc4" }}
+            >
+              📺 Live Dashboard ↗
+            </a>
+            <button
+              style={{ ...btn, borderColor: "#ff5252", color: "#ff8a80" }}
+              onClick={handleLogout}
+            >
               Logout
             </button>
-            <button style={{ ...btn, background: gold, color: "#2a1606" }} onClick={() => navigate({ to: "/" })}>
+            <button
+              style={{ ...btn, background: gold, color: "#2a1606" }}
+              onClick={() => navigate({ to: "/" })}
+            >
               Play Game ➔
             </button>
           </div>
@@ -193,13 +477,21 @@ export function AdminPage() {
         {activeTab === "settings" && (
           <div style={{ ...panel, padding: "28px 24px" }}>
             <h2 style={{ color: gold, letterSpacing: 2, margin: "0 0 20px 0", fontSize: 20 }}>
-              GAMEPLAY BALANCE & TUNING CONFIGURATION
+              GAMEPLAY BALANCE &amp; TUNING CONFIGURATION
             </h2>
 
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 20 }}>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(290px, 1fr))",
+                gap: 20,
+              }}
+            >
               {/* Hearts / Lives */}
               <div style={{ ...panel, padding: 16 }}>
-                <label style={{ color: gold, fontWeight: "bold", display: "block", marginBottom: 6 }}>
+                <label
+                  style={{ color: gold, fontWeight: "bold", display: "block", marginBottom: 6 }}
+                >
                   ❤️ Starting Lives (Hearts):
                 </label>
                 <div style={{ display: "flex", gap: 8 }}>
@@ -210,12 +502,15 @@ export function AdminPage() {
                         ...btn,
                         flex: 1,
                         padding: "8px 0",
+                        fontSize: 12,
                         background: settings.initialHearts === val ? gold : "transparent",
                         color: settings.initialHearts === val ? "#2a1606" : gold,
                       }}
-                      onClick={() => setSettings((s) => ({ ...s, initialHearts: val, godMode: val === 99 }))}
+                      onClick={() =>
+                        setSettings((s) => ({ ...s, initialHearts: val, godMode: val === 99 }))
+                      }
                     >
-                      {val === 99 ? "God Mode (99)" : `${val} Hearts`}
+                      {val === 99 ? "God (99)" : `${val} Hearts`}
                     </button>
                   ))}
                 </div>
@@ -223,7 +518,9 @@ export function AdminPage() {
 
               {/* Chamber Base Time Multiplier */}
               <div style={{ ...panel, padding: 16 }}>
-                <label style={{ color: gold, fontWeight: "bold", display: "block", marginBottom: 6 }}>
+                <label
+                  style={{ color: gold, fontWeight: "bold", display: "block", marginBottom: 6 }}
+                >
                   ⏳ Chamber Time Multiplier:
                 </label>
                 <div style={{ display: "flex", gap: 8 }}>
@@ -239,7 +536,7 @@ export function AdminPage() {
                         ...btn,
                         flex: 1,
                         padding: "8px 0",
-                        fontSize: 12,
+                        fontSize: 11,
                         background: settings.chamberTimeFactor === item.val ? gold : "transparent",
                         color: settings.chamberTimeFactor === item.val ? "#2a1606" : gold,
                       }}
@@ -253,7 +550,9 @@ export function AdminPage() {
 
               {/* Torch Oil Decay */}
               <div style={{ ...panel, padding: 16 }}>
-                <label style={{ color: gold, fontWeight: "bold", display: "block", marginBottom: 6 }}>
+                <label
+                  style={{ color: gold, fontWeight: "bold", display: "block", marginBottom: 6 }}
+                >
                   🔥 Torch Oil Decay Rate:
                 </label>
                 <div style={{ display: "flex", gap: 8 }}>
@@ -269,10 +568,24 @@ export function AdminPage() {
                         flex: 1,
                         padding: "8px 0",
                         fontSize: 12,
-                        background: settings.infiniteTorch === item.inf && settings.torchDecayRate === item.rate ? gold : "transparent",
-                        color: settings.infiniteTorch === item.inf && settings.torchDecayRate === item.rate ? "#2a1606" : gold,
+                        background:
+                          settings.infiniteTorch === item.inf &&
+                          settings.torchDecayRate === item.rate
+                            ? gold
+                            : "transparent",
+                        color:
+                          settings.infiniteTorch === item.inf &&
+                          settings.torchDecayRate === item.rate
+                            ? "#2a1606"
+                            : gold,
                       }}
-                      onClick={() => setSettings((s) => ({ ...s, torchDecayRate: item.rate, infiniteTorch: item.inf }))}
+                      onClick={() =>
+                        setSettings((s) => ({
+                          ...s,
+                          torchDecayRate: item.rate,
+                          infiniteTorch: item.inf,
+                        }))
+                      }
                     >
                       {item.label}
                     </button>
@@ -282,7 +595,9 @@ export function AdminPage() {
 
               {/* Anubis Shadow AI */}
               <div style={{ ...panel, padding: 16 }}>
-                <label style={{ color: gold, fontWeight: "bold", display: "block", marginBottom: 6 }}>
+                <label
+                  style={{ color: gold, fontWeight: "bold", display: "block", marginBottom: 6 }}
+                >
                   💀 Anubis Shadow Behavior:
                 </label>
                 <div style={{ display: "flex", gap: 8 }}>
@@ -299,10 +614,24 @@ export function AdminPage() {
                         flex: 1,
                         padding: "8px 0",
                         fontSize: 11,
-                        background: settings.enemyDisabled === item.dis && settings.enemySpeedSeconds === item.spd ? gold : "transparent",
-                        color: settings.enemyDisabled === item.dis && settings.enemySpeedSeconds === item.spd ? "#2a1606" : gold,
+                        background:
+                          settings.enemyDisabled === item.dis &&
+                          settings.enemySpeedSeconds === item.spd
+                            ? gold
+                            : "transparent",
+                        color:
+                          settings.enemyDisabled === item.dis &&
+                          settings.enemySpeedSeconds === item.spd
+                            ? "#2a1606"
+                            : gold,
                       }}
-                      onClick={() => setSettings((s) => ({ ...s, enemySpeedSeconds: item.spd, enemyDisabled: item.dis }))}
+                      onClick={() =>
+                        setSettings((s) => ({
+                          ...s,
+                          enemySpeedSeconds: item.spd,
+                          enemyDisabled: item.dis,
+                        }))
+                      }
                     >
                       {item.label}
                     </button>
@@ -312,7 +641,9 @@ export function AdminPage() {
 
               {/* Floor Spike Trap Severity */}
               <div style={{ ...panel, padding: 16 }}>
-                <label style={{ color: gold, fontWeight: "bold", display: "block", marginBottom: 6 }}>
+                <label
+                  style={{ color: gold, fontWeight: "bold", display: "block", marginBottom: 6 }}
+                >
                   ⚡ Spike Trap Damage:
                 </label>
                 <div style={{ display: "flex", gap: 8 }}>
@@ -339,40 +670,71 @@ export function AdminPage() {
                 </div>
               </div>
 
-              {/* Level / Chamber Warp */}
-              <div style={{ ...panel, padding: 16 }}>
-                <label style={{ color: gold, fontWeight: "bold", display: "block", marginBottom: 6 }}>
-                  🚪 Level Warp (Starting Chamber):
+              {/* Level / Chamber Warp (Up to 12 Chambers) */}
+              <div style={{ ...panel, padding: 16, gridColumn: "1 / -1" }}>
+                <label
+                  style={{ color: gold, fontWeight: "bold", display: "block", marginBottom: 10 }}
+                >
+                  🚪 Level Warp (Starting Chamber — 12 Named Tiers):
                 </label>
-                <div style={{ display: "flex", gap: 8 }}>
-                  {[0, 1, 2, 3, 4, 5].map((lvl) => (
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))",
+                    gap: 8,
+                  }}
+                >
+                  {Array.from({ length: 12 }).map((_, lvl) => (
                     <button
                       key={lvl}
                       style={{
                         ...btn,
-                        flex: 1,
-                        padding: "8px 0",
+                        padding: "8px 4px",
                         fontSize: 12,
                         background: settings.startChamber === lvl ? gold : "transparent",
                         color: settings.startChamber === lvl ? "#2a1606" : gold,
                       }}
                       onClick={() => setSettings((s) => ({ ...s, startChamber: lvl }))}
                     >
-                      Chamber {lvl + 1}
+                      Chamber {toRoman(lvl + 1)}
                     </button>
                   ))}
                 </div>
               </div>
             </div>
 
-            <div style={{ marginTop: 28, display: "flex", gap: 14, alignItems: "center" }}>
-              <button style={{ ...btn, background: gold, color: "#2a1606", padding: "12px 28px", fontSize: 16 }} onClick={handleSaveSettings}>
+            <div
+              style={{
+                marginTop: 28,
+                display: "flex",
+                gap: 14,
+                alignItems: "center",
+                flexWrap: "wrap",
+              }}
+            >
+              <button
+                style={{
+                  ...btn,
+                  background: gold,
+                  color: "#2a1606",
+                  padding: "12px 28px",
+                  fontSize: 16,
+                }}
+                onClick={handleSaveSettings}
+              >
                 💾 SAVE ADMIN SETTINGS
               </button>
-              <button style={{ ...btn, background: "transparent", color: "#ccc" }} onClick={handleResetSettings}>
+              <button
+                style={{ ...btn, background: "transparent", color: "#ccc" }}
+                onClick={handleResetSettings}
+              >
                 Reset to Defaults
               </button>
-              {saveSuccess && <span style={{ color: "#4caf50", fontWeight: "bold" }}>✓ Settings Saved Successfully!</span>}
+              {saveSuccess && (
+                <span style={{ color: "#4caf50", fontWeight: "bold" }}>
+                  ✓ Settings Saved Successfully!
+                </span>
+              )}
             </div>
           </div>
         )}
@@ -380,28 +742,108 @@ export function AdminPage() {
         {/* TAB 2: LEADERBOARD DATABASE MANAGER */}
         {activeTab === "leaderboard" && (
           <div style={{ ...panel, padding: "28px 24px" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
-              <h2 style={{ color: gold, letterSpacing: 2, margin: 0, fontSize: 20 }}>
-                LEADERBOARD RECORDS MODERATION
-              </h2>
-              <button style={{ ...btn, padding: "6px 14px", fontSize: 12 }} onClick={() => refetch()}>
-                🔄 Refresh Records
-              </button>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 12,
+                marginBottom: 16,
+              }}
+            >
+              <div>
+                <h2 style={{ color: gold, letterSpacing: 2, margin: 0, fontSize: 20 }}>
+                  LEADERBOARD RECORDS MODERATION
+                </h2>
+                <div style={{ fontSize: 12, opacity: 0.8, marginTop: 4 }}>
+                  <span style={{ color: "#4caf50" }}>● LIVE SYNC</span> · Auto-refreshing every 4s ·{" "}
+                  {scores?.length ?? 0} total records
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                <button
+                  style={{ ...btn, padding: "8px 14px", fontSize: 12 }}
+                  onClick={() => refetch()}
+                >
+                  🔄 Refresh Now
+                </button>
+                <button
+                  style={{
+                    ...btn,
+                    padding: "8px 14px",
+                    fontSize: 12,
+                    borderColor: "#ff9800",
+                    color: "#ffb74d",
+                  }}
+                  disabled={!scores?.length || clearMutation.isPending}
+                  onClick={() => {
+                    setConfirmClearModal("chamber1_only");
+                    setConfirmText("");
+                  }}
+                >
+                  🧹 Clear Chamber 1 Only
+                </button>
+                <button
+                  style={{
+                    ...btn,
+                    padding: "8px 16px",
+                    fontSize: 12,
+                    background: "rgba(211,47,47,0.22)",
+                    borderColor: "#ff5252",
+                    color: "#ff8a80",
+                  }}
+                  disabled={!scores?.length || clearMutation.isPending}
+                  onClick={() => {
+                    setConfirmClearModal("all");
+                    setConfirmText("");
+                  }}
+                >
+                  🗑️ CLEAR ENTIRE LEADERBOARD
+                </button>
+              </div>
             </div>
 
+            {adminMessage && (
+              <div
+                style={{
+                  padding: "10px 14px",
+                  marginBottom: 16,
+                  border: `1px solid ${adminMessage.type === "ok" ? "#4caf50" : "#ff5252"}`,
+                  background:
+                    adminMessage.type === "ok" ? "rgba(76,175,80,0.12)" : "rgba(255,82,82,0.12)",
+                  color: adminMessage.type === "ok" ? "#a5d6a7" : "#ff8a80",
+                  fontSize: 13,
+                }}
+              >
+                {adminMessage.text}
+              </div>
+            )}
+
             <p style={{ opacity: 0.8, fontSize: 13, marginBottom: 16 }}>
-              View and delete spam, offensive entries, or unwanted test scores directly from the Supabase database.
+              Delete individual spam scores or wipe the entire tournament leaderboard for a fresh
+              event/round.
             </p>
 
             {isLoading ? (
-              <p style={{ textAlign: "center", padding: 30, color: gold }}>Loading temple archives…</p>
+              <p style={{ textAlign: "center", padding: 30, color: gold }}>
+                Loading temple archives…
+              </p>
             ) : !scores?.length ? (
-              <p style={{ textAlign: "center", padding: 30, opacity: 0.7 }}>No scores recorded in database.</p>
+              <p style={{ textAlign: "center", padding: 30, opacity: 0.7 }}>
+                No scores recorded in database.
+              </p>
             ) : (
               <div style={{ overflowX: "auto" }}>
                 <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 14 }}>
                   <thead>
-                    <tr style={{ borderBottom: "2px solid rgba(242,193,78,0.4)", color: gold, textAlign: "left" }}>
+                    <tr
+                      style={{
+                        borderBottom: "2px solid rgba(242,193,78,0.4)",
+                        color: gold,
+                        textAlign: "left",
+                      }}
+                    >
                       <th style={{ padding: 10 }}>EXPLORER</th>
                       <th style={{ padding: 10, textAlign: "center" }}>CHAMBER</th>
                       <th style={{ padding: 10, textAlign: "right" }}>TIME</th>
@@ -414,16 +856,23 @@ export function AdminPage() {
                     {scores.map((row) => (
                       <tr key={row.id} style={{ borderBottom: "1px solid rgba(242,193,78,0.15)" }}>
                         <td style={{ padding: 10, fontWeight: "bold" }}>{row.player_name}</td>
-                        <td style={{ padding: 10, textAlign: "center", color: gold }}>Chamber {row.chamber}</td>
+                        <td style={{ padding: 10, textAlign: "center", color: gold }}>
+                          Chamber {row.chamber}
+                        </td>
                         <td style={{ padding: 10, textAlign: "right" }}>
                           {Math.floor(row.seconds / 60)}:{String(row.seconds % 60).padStart(2, "0")}
                         </td>
-                        <td style={{ padding: 10, textAlign: "right", opacity: 0.8 }}>{row.steps}</td>
-                        <td style={{ padding: 10, textAlign: "center", fontSize: 12, opacity: 0.7 }}>
-                          {new Date(row.created_at).toLocaleDateString()}
+                        <td style={{ padding: 10, textAlign: "right", opacity: 0.8 }}>
+                          {row.steps}
+                        </td>
+                        <td
+                          style={{ padding: 10, textAlign: "center", fontSize: 12, opacity: 0.7 }}
+                        >
+                          {new Date(row.created_at).toLocaleString()}
                         </td>
                         <td style={{ padding: 10, textAlign: "center" }}>
                           <button
+                            disabled={deleteMutation.isPending}
                             style={{
                               background: "rgba(255,0,0,0.15)",
                               border: "1px solid #ff5252",
@@ -451,6 +900,84 @@ export function AdminPage() {
           </div>
         )}
       </div>
+
+      {/* Confirmation Modal for Clearing Leaderboard */}
+      {confirmClearModal && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 90,
+            display: "grid",
+            placeItems: "center",
+            background: "rgba(0,0,0,0.85)",
+            backdropFilter: "blur(6px)",
+            padding: 16,
+          }}
+        >
+          <div
+            style={{
+              ...panel,
+              borderColor: "#ff5252",
+              width: "min(440px, 94vw)",
+              padding: "28px 24px",
+              textAlign: "center",
+            }}
+          >
+            <div style={{ fontSize: 38 }}>⚠️</div>
+            <h3 style={{ color: "#ff8a80", letterSpacing: 2, margin: "8px 0" }}>
+              {confirmClearModal === "all"
+                ? "CLEAR ENTIRE LEADERBOARD?"
+                : "CLEAR CHAMBER 1 RECORDS?"}
+            </h3>
+            <p style={{ fontSize: 13, opacity: 0.88, lineHeight: 1.6 }}>
+              {confirmClearModal === "all"
+                ? "This will permanently delete ALL player scores from the Hall of Pharaohs database. Type CLEAR below to confirm."
+                : "This will permanently delete all Chamber 1 runs while keeping higher chamber achievements. Type CLEAR below to confirm."}
+            </p>
+            <input
+              value={confirmText}
+              onChange={(e) => setConfirmText(e.target.value)}
+              placeholder="Type CLEAR"
+              style={{
+                ...panel,
+                width: "100%",
+                boxSizing: "border-box",
+                padding: "10px 12px",
+                color: "#f6e3b4",
+                textAlign: "center",
+                letterSpacing: 3,
+                fontFamily: "inherit",
+                marginTop: 8,
+              }}
+            />
+            <div style={{ display: "flex", gap: 10, justifyContent: "center", marginTop: 18 }}>
+              <button
+                style={{ ...btn, color: "#ccc" }}
+                onClick={() => {
+                  setConfirmClearModal(null);
+                  setConfirmText("");
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                disabled={confirmText.trim().toUpperCase() !== "CLEAR" || clearMutation.isPending}
+                style={{
+                  ...btn,
+                  background: confirmText.trim().toUpperCase() === "CLEAR" ? "#d32f2f" : "#3a1c1c",
+                  borderColor: "#ff5252",
+                  color: "#fff",
+                  opacity: confirmText.trim().toUpperCase() === "CLEAR" ? 1 : 0.5,
+                }}
+                onClick={() => clearMutation.mutate(confirmClearModal)}
+              >
+                {clearMutation.isPending ? "CLEARING..." : "CONFIRM WIPE"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

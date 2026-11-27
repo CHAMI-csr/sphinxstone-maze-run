@@ -28,3 +28,7 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Game
+- Maze rules live in src/game/maze.ts (no React/three) and the scene only draws them; keeps logic testable.
+- The game route uses ssr:false because the 3D canvas needs the browser.

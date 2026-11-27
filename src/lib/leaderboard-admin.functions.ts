@@ -29,10 +29,11 @@ export const adminVerifyLogin = createServerFn({ method: "POST" })
     return { ok: true as const };
   });
 
-// Helper: get a Supabase client with the best available key (service role > publishable)
+// Helper: get a Supabase client with the best available key (service role > secret > publishable)
 async function getAdminSupabaseClient() {
   const url = process.env["SUPABASE_URL"];
-  const serviceKey = process.env["SUPABASE_SERVICE_ROLE_KEY"];
+  // Support both naming conventions: SUPABASE_SERVICE_ROLE_KEY (classic) and SUPABASE_SECRET_KEY (Lovable new)
+  const serviceKey = process.env["SUPABASE_SERVICE_ROLE_KEY"] || process.env["SUPABASE_SECRET_KEY"];
   const publishableKey = process.env["SUPABASE_PUBLISHABLE_KEY"];
 
   if (!url) throw new Error("SUPABASE_URL not set");

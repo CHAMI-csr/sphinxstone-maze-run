@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { makeLevel, canMove, findPath, stepEnemy } from "../game/maze";
 
 describe("Maze Game Logic (src/game/maze.ts)", () => {
-  it("generates a valid chamber level with traps, keys, and stone gate", () => {
+  it("generates a valid chamber level with traps, keys, shield, and stone gate", () => {
     const level = makeLevel(0, 42);
     expect(level.size).toBeGreaterThan(5);
     expect(level.start).toEqual([1, 1]);
@@ -10,6 +10,7 @@ describe("Maze Game Logic (src/game/maze.ts)", () => {
     expect(level.ankhs.length).toBe(2);
     expect(level.traps.length).toBeGreaterThan(0);
     expect(level.oilJars.length).toBeGreaterThan(0);
+    expect(level.shieldAmulet).toBeDefined();
     expect(level.scarabKey).toBeDefined();
     expect(level.stoneGate).toBeDefined();
     expect(level.estimatedSeconds).toBeGreaterThan(30);

@@ -83,12 +83,11 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       { name: "viewport", content: "width=device-width, initial-scale=1" },
       { title: "Tomb of Anubis" },
       { name: "description", content: "A 3D Egyptian maze puzzle game" },
-      { name: "author", content: "Lovable" },
+      { name: "author", content: "Tomb of Anubis" },
       { property: "og:title", content: "Tomb of Anubis" },
       { property: "og:description", content: "A 3D Egyptian maze puzzle game" },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
-      { name: "twitter:site", content: "@Lovable" },
     ],
     links: [
       {

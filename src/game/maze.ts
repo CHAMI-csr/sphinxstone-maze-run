@@ -17,6 +17,7 @@ export interface Level {
   stoneGate: [number, number];
   traps: Trap[];
   oilJars: [number, number][];
+  shieldAmulet: [number, number];
   enemyStart: [number, number];
   estimatedSeconds: number;
 }
@@ -77,9 +78,10 @@ export function makeLevel(n: number, seed: number): Level {
     [exit[0], exit[1] - 1],
   ];
   const validGateTiles = exitNeighbors.filter(([gx, gy]) => grid[gy]?.[gx] === 0);
-  const stoneGate: [number, number] = validGateTiles.length > 0
-    ? validGateTiles[Math.floor(rand() * validGateTiles.length)]!
-    : [exit[0] - 1, exit[1]];
+  const stoneGate: [number, number] =
+    validGateTiles.length > 0
+      ? validGateTiles[Math.floor(rand() * validGateTiles.length)]!
+      : [exit[0] - 1, exit[1]];
 
   const occupied = new Set<string>([
     `${start[0]},${start[1]}`,
@@ -146,6 +148,17 @@ export function makeLevel(n: number, seed: number): Level {
     }
   }
 
+  // Pick Shield Amulet of Ra
+  let shieldAmulet: [number, number] = [start[0] + 2, start[1] + 2];
+  for (const c of shuffledFloors) {
+    const key = `${c[0]},${c[1]}`;
+    if (!occupied.has(key)) {
+      shieldAmulet = c;
+      occupied.add(key);
+      break;
+    }
+  }
+
   // Pick Anubis Shadow / Mummy spawn (at least 6 steps away from player start)
   let enemyStart: [number, number] = [size - 3, size - 3];
   for (const c of shuffledFloors) {
@@ -170,6 +183,7 @@ export function makeLevel(n: number, seed: number): Level {
     stoneGate,
     traps,
     oilJars,
+    shieldAmulet,
     enemyStart,
     estimatedSeconds,
   };

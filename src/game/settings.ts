@@ -8,6 +8,7 @@ export interface GameSettings {
   godMode: boolean; // default false (infinite hearts)
   startChamber: number; // default 0 (0 = Chamber 1)
   trapDamage: number; // default 1 (hearts lost per trap)
+  allowTryAgain: boolean; // default false; admin can enable live after game over
 }
 
 export const DEFAULT_SETTINGS: GameSettings = {
@@ -20,6 +21,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   godMode: false,
   startChamber: 0,
   trapDamage: 1,
+  allowTryAgain: false,
 };
 
 export function getGameSettings(): GameSettings {

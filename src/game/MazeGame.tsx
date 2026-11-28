@@ -1,53 +1,188 @@
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { Environment, Lightformer } from "@react-three/drei";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { RealtimeChannel } from "@supabase/supabase-js";
 import * as THREE from "three";
-import { canMove, makeLevel, findPath, stepEnemy, type Level, type Trap } from "./maze";
-import { supabase } from "@/integrations/supabase/client";
-import { getRouteHint } from "@/lib/route-hint.functions";
+import {
+  canMove,
+  makeLevel,
+  stepEnemy,
+  repelEnemyPosition,
+  computeSpiritGuide,
+  toRoman,
+  type Level,
+  type Trap,
+} from "./maze";
+import { supabase } from "@/lib/supabase";
 import { sound } from "./audio";
 import { getGameSettings } from "./settings";
+import { checkLeaderboardUsername, submitPlayerScore } from "@/lib/leaderboard-submit.functions";
 
 const MOVE_SPEED = 12;
 const TURN_SPEED = 10;
-const WALL_H = 1.4;
-const FACING: [number, number][] = [[0, -1], [1, 0], [0, 1], [-1, 0]]; // N E S W
-const FACING_NAME = ["north", "east", "south", "west"];
+const WALL_H = 1.65;
+const FACING: [number, number][] = [
+  [0, -1],
+  [1, 0],
+  [0, 1],
+  [-1, 0],
+]; // N E S W
+const COMPASS_LABEL = ["NORTH", "EAST", "SOUTH", "WEST"];
 
-function sandTexture(hiero: boolean) {
-  const c = document.createElement("canvas");
-  c.width = c.height = 128;
-  const g = c.getContext("2d")!;
-  g.fillStyle = hiero ? "#c99a5b" : "#d8b47a";
-  g.fillRect(0, 0, 128, 128);
-  for (let i = 0; i < 900; i++) {
-    g.fillStyle = `rgba(${90 + Math.random() * 60},${60 + Math.random() * 40},30,${Math.random() * 0.18})`;
-    g.fillRect(Math.random() * 128, Math.random() * 128, 2, 2);
+function createSandstoneTextures(
+  kind: "wall" | "floor" | "ceiling",
+  baseHex: string,
+): { map: THREE.CanvasTexture; bumpMap: THREE.CanvasTexture } {
+  const size = 256;
+  const colorCanvas = document.createElement("canvas");
+  colorCanvas.width = colorCanvas.height = size;
+  const g = colorCanvas.getContext("2d")!;
+
+  const bumpCanvas = document.createElement("canvas");
+  bumpCanvas.width = bumpCanvas.height = size;
+  const bg = bumpCanvas.getContext("2d")!;
+
+  g.fillStyle = baseHex;
+  g.fillRect(0, 0, size, size);
+  bg.fillStyle = "#888888";
+  bg.fillRect(0, 0, size, size);
+
+  // Subtle sandstone sediment bands & weathered stone grain
+  for (let y = 0; y < size; y += 4) {
+    const band = Math.sin(y * 0.09) * 10;
+    g.fillStyle = `rgba(${110 + band}, ${75 + band * 0.6}, 38, 0.08)`;
+    g.fillRect(0, y, size, 3);
   }
-  g.strokeStyle = "rgba(80,50,20,0.5)";
-  g.lineWidth = 2;
-  if (hiero) {
-    g.strokeRect(4, 4, 120, 120);
-    g.fillStyle = "rgba(70,40,15,0.55)";
-    g.font = "26px serif";
-    const glyphs = ["𓂀", "𓋹", "𓆣", "𓃭", "𓅓", "𓊖", "𓇳", "𓁹"];
-    for (let r = 0; r < 3; r++) {
-      for (let k = 0; k < 3; k++) {
-        g.fillText(glyphs[Math.floor(Math.random() * glyphs.length)]!, 14 + k * 36, 38 + r * 36);
+
+  for (let i = 0; i < 2400; i++) {
+    const px = Math.random() * size;
+    const py = Math.random() * size;
+    const w = 1 + Math.random() * 2.5;
+    const shade = Math.random();
+    g.fillStyle =
+      shade > 0.5
+        ? `rgba(255,225,170,${Math.random() * 0.11})`
+        : `rgba(45,25,10,${Math.random() * 0.16})`;
+    g.fillRect(px, py, w, w);
+
+    const bVal = Math.floor(110 + (shade - 0.5) * 90);
+    bg.fillStyle = `rgb(${bVal},${bVal},${bVal})`;
+    bg.fillRect(px, py, w, w);
+  }
+
+  if (kind === "wall") {
+    // Ashlar stone blocks mortar seams
+    g.strokeStyle = "rgba(42,24,10,0.65)";
+    g.lineWidth = 4;
+    bg.strokeStyle = "#222222";
+    bg.lineWidth = 5;
+
+    for (let row = 0; row < 4; row++) {
+      const y = row * 64;
+      g.beginPath();
+      g.moveTo(0, y);
+      g.lineTo(size, y);
+      g.stroke();
+      bg.beginPath();
+      bg.moveTo(0, y);
+      bg.lineTo(size, y);
+      bg.stroke();
+
+      const offset = (row % 2) * 64;
+      for (let col = 0; col < 2; col++) {
+        const x = (col * 128 + offset) % size;
+        g.beginPath();
+        g.moveTo(x, y);
+        g.lineTo(x, y + 64);
+        g.stroke();
+        bg.beginPath();
+        bg.moveTo(x, y);
+        bg.lineTo(x, y + 64);
+        bg.stroke();
       }
     }
+
+    // Gold-leaf frieze trim near top & carved Egyptian hieroglyphs
+    g.fillStyle = "rgba(218,165,45,0.22)";
+    g.fillRect(0, 14, size, 8);
+    g.fillRect(0, size - 22, size, 6);
+
+    const glyphs = ["𓂀", "𓋹", "𓆣", "𓃭", "𓅓", "𓊖", "𓇳", "𓁹"];
+    g.font = "30px serif";
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 4; c++) {
+        const gx = 32 + c * 64;
+        const gy = 52 + r * 72;
+        const glyph = glyphs[(r * 4 + c) % glyphs.length]!;
+        g.fillStyle = "rgba(48,26,10,0.62)";
+        g.fillText(glyph, gx, gy);
+        g.fillStyle = "rgba(235,185,75,0.2)";
+        g.fillText(glyph, gx - 1, gy - 1);
+
+        bg.fillStyle = "#353535";
+        bg.font = "30px serif";
+        bg.textAlign = "center";
+        bg.textBaseline = "middle";
+        bg.fillText(glyph, gx, gy);
+      }
+    }
+  } else if (kind === "floor") {
+    // Paver grid & sand-filled cracks
+    g.strokeStyle = "rgba(55,34,15,0.45)";
+    g.lineWidth = 3;
+    bg.strokeStyle = "#333333";
+    bg.lineWidth = 4;
+    for (let i = 0; i <= 4; i++) {
+      const p = i * 64;
+      g.beginPath();
+      g.moveTo(p, 0);
+      g.lineTo(p, size);
+      g.moveTo(0, p);
+      g.lineTo(size, p);
+      g.stroke();
+
+      bg.beginPath();
+      bg.moveTo(p, 0);
+      bg.lineTo(p, size);
+      bg.moveTo(0, p);
+      bg.lineTo(size, p);
+      bg.stroke();
+    }
   } else {
-    g.strokeRect(0, 0, 64, 64);
-    g.strokeRect(64, 64, 64, 64);
+    // Dark carved ceiling coffers
+    g.fillStyle = "rgba(18,10,5,0.55)";
+    g.fillRect(0, 0, size, size);
+    g.strokeStyle = "rgba(95,62,28,0.5)";
+    g.lineWidth = 6;
+    g.strokeRect(12, 12, size - 24, size - 24);
+    bg.strokeStyle = "#d0d0d0";
+    bg.lineWidth = 8;
+    bg.strokeRect(12, 12, size - 24, size - 24);
   }
-  const t = new THREE.CanvasTexture(c);
-  t.colorSpace = THREE.SRGBColorSpace;
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  return t;
+
+  const map = new THREE.CanvasTexture(colorCanvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+
+  const bumpMap = new THREE.CanvasTexture(bumpCanvas);
+  bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+
+  return { map, bumpMap };
 }
 
 type Dir = [number, number];
+
+interface EnemyRuntime {
+  x: number;
+  y: number;
+  prevX?: number;
+  prevY?: number;
+  stunnedUntil: number; // Date.now() ms
+  hitCooldownUntil: number; // Date.now() ms
+}
 
 interface GameState {
   x: number;
@@ -57,32 +192,89 @@ interface GameState {
   hasKey: boolean;
   hasShield: boolean;
   collectedOil: Set<number>;
-  enemyX: number;
-  enemyY: number;
+  collectedSpiritBooks: Set<number>;
+  enemies: EnemyRuntime[];
 }
 
 interface Input {
   move: Dir | null;
   turns: number;
   jump: boolean;
-  flash: boolean;
 }
 
-function Scene({
+export interface LivePlayerState {
+  sessionId: string;
+  name: string;
+  chamberIndex: number;
+  seed: number;
+  x: number;
+  y: number;
+  facing: number;
+  hearts: number;
+  torchOil: number;
+  stepCount: number;
+  hasKey: boolean;
+  gateOpen: boolean;
+  hasShield: boolean;
+  collectedAnkhs: number[];
+  collectedOil: number[];
+  enemies: [number, number][];
+  sentAt: number;
+}
+
+function DustMotes({ size }: { size: number }) {
+  const pointsRef = useRef<THREE.Points>(null);
+  const positions = useMemo(() => {
+    const count = Math.min(260, size * 10);
+    const arr = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      arr[i * 3] = Math.random() * size;
+      arr[i * 3 + 1] = 0.15 + Math.random() * (WALL_H - 0.3);
+      arr[i * 3 + 2] = Math.random() * size;
+    }
+    return arr;
+  }, [size]);
+
+  useFrame((state) => {
+    if (!pointsRef.current) return;
+    pointsRef.current.rotation.y = Math.sin(state.clock.elapsedTime * 0.08) * 0.02;
+    pointsRef.current.position.y = Math.sin(state.clock.elapsedTime * 0.7) * 0.05;
+  });
+
+  return (
+    <points ref={pointsRef}>
+      <bufferGeometry>
+        <bufferAttribute attach="attributes-position" args={[positions, 3]} />
+      </bufferGeometry>
+      <pointsMaterial
+        color="#ffd788"
+        size={0.032}
+        transparent
+        opacity={0.45}
+        sizeAttenuation
+        depthWrite={false}
+      />
+    </points>
+  );
+}
+
+const Scene = memo(function Scene({
   level,
   game,
   input,
-  torchOil,
-  hasKey,
-  hasShield,
-  gateOpen,
-  isFlashing,
-  enemyStunnedUntil,
+  isPlayingRef,
+  torchOilRef,
+  isFlashingRef,
+  cameraShakeUntilRef,
+  guidePath,
   onCollectAnkh,
   onCollectKey,
   onCollectOil,
+  onCollectGuideBook,
   onCollectShield,
   onHitTrap,
+  onHitFallingRock,
+  onGateBlocked,
   onHitEnemy,
   onWin,
   onLeapTrapSuccess,
@@ -91,28 +283,51 @@ function Scene({
   level: Level;
   game: React.MutableRefObject<GameState>;
   input: React.MutableRefObject<Input>;
-  torchOil: number;
-  hasKey: boolean;
-  hasShield: boolean;
-  gateOpen: boolean;
-  isFlashing: boolean;
-  enemyStunnedUntil: number;
+  isPlayingRef: React.MutableRefObject<boolean>;
+  torchOilRef: React.MutableRefObject<number>;
+  isFlashingRef: React.MutableRefObject<boolean>;
+  cameraShakeUntilRef: React.MutableRefObject<number>;
+  guidePath: [number, number][];
   onCollectAnkh: (total: number) => void;
   onCollectKey: () => void;
   onCollectOil: (i: number) => void;
+  onCollectGuideBook: () => void;
   onCollectShield: () => void;
   onHitTrap: (trap: Trap) => void;
-  onHitEnemy: () => void;
+  onHitFallingRock: () => void;
+  onGateBlocked: () => void;
+  onHitEnemy: (enemyIndex: number) => void;
   onWin: () => void;
   onLeapTrapSuccess: () => void;
   moves: React.MutableRefObject<number>;
 }) {
-  const wallTex = useMemo(() => sandTexture(true), []);
+  const wallTex = useMemo(
+    () => createSandstoneTextures("wall", level.theme.wallTint),
+    [level.theme.wallTint],
+  );
   const floorTex = useMemo(() => {
-    const t = sandTexture(false);
-    t.repeat.set(level.size / 2, level.size / 2);
-    return t;
-  }, [level.size]);
+    const tex = createSandstoneTextures("floor", level.theme.floorTint);
+    tex.map.repeat.set(level.size / 2, level.size / 2);
+    tex.bumpMap.repeat.set(level.size / 2, level.size / 2);
+    return tex;
+  }, [level.size, level.theme.floorTint]);
+  const ceilingTex = useMemo(() => {
+    const tex = createSandstoneTextures("ceiling", level.theme.wallTint);
+    tex.map.repeat.set(level.size / 2, level.size / 2);
+    tex.bumpMap.repeat.set(level.size / 2, level.size / 2);
+    return tex;
+  }, [level.size, level.theme.wallTint]);
+
+  useEffect(() => {
+    return () => {
+      wallTex.map.dispose();
+      wallTex.bumpMap.dispose();
+      floorTex.map.dispose();
+      floorTex.bumpMap.dispose();
+      ceilingTex.map.dispose();
+      ceilingTex.bumpMap.dispose();
+    };
+  }, [wallTex, floorTex, ceilingTex]);
 
   const walls = useMemo(() => {
     const out: [number, number][] = [];
@@ -132,24 +347,42 @@ function Scene({
 
   const player = useRef<THREE.Group>(null);
   const torch = useRef<THREE.PointLight>(null);
-  const stoneGateMesh = useRef<THREE.Mesh>(null);
+  const heldTorch = useRef<THREE.Group>(null);
+  const flameMesh = useRef<THREE.Mesh>(null);
+  const fogRef = useRef<THREE.Fog>(null);
+  const ambientRef = useRef<THREE.AmbientLight>(null);
+  const stoneGateMesh = useRef<THREE.Group>(null);
+  const gateSandRefs = useRef<(THREE.Mesh | null)[]>([]);
+  const fallingStoneRefs = useRef<(THREE.Group | null)[]>([]);
+  const fallingWarningRefs = useRef<(THREE.Mesh | null)[]>([]);
+  const fallingTrapHitCycles = useRef<number[]>([]);
+  const gateOpenStartedAt = useRef<number | null>(null);
+  const gateHintCooldown = useRef(0);
   const keyMesh = useRef<THREE.Group>(null);
   const shieldMesh = useRef<THREE.Group>(null);
-  const enemyMesh = useRef<THREE.Group>(null);
+  const enemyMeshes = useRef<(THREE.Group | null)[]>([]);
+  const enemyStunRings = useRef<(THREE.Mesh | null)[]>([]);
   const ankhRefs = useRef<(THREE.Group | null)[]>([]);
   const oilRefs = useRef<(THREE.Group | null)[]>([]);
+  const spiritBookRefs = useRef<(THREE.Group | null)[]>([]);
+  const brazierLights = useRef<(THREE.PointLight | null)[]>([]);
   const door = useRef<THREE.Mesh>(null);
+  const portalHalo = useRef<THREE.Mesh>(null);
+
   const won = useRef(false);
   const heading = useRef(game.current.facing * (Math.PI / 2));
   const { camera, gl } = useThree();
 
-  const enemyRenderPos = useRef(new THREE.Vector3(level.enemyStart[0], 0.6, level.enemyStart[1]));
-  const trapCooldown = useRef(0);
-  const enemyCooldown = useRef(0);
+  const enemyRenderPositions = useRef<THREE.Vector3[]>([]);
+  useEffect(() => {
+    enemyRenderPositions.current = level.enemies.map(([ex, ey]) => new THREE.Vector3(ex, 0.55, ey));
+  }, [level]);
 
-  // Jump physics
+  const trapCooldown = useRef(0);
   const isJumping = useRef(false);
   const jumpTime = useRef(0);
+  const jumpSafeUntil = useRef(0);
+  const walkBobPhase = useRef(0);
 
   useEffect(() => {
     won.current = false;
@@ -162,60 +395,92 @@ function Scene({
     const p = player.current;
     if (!p) return;
     const g = game.current;
+    const gateUnlocked = g.hasKey && g.collected.size === level.ankhs.length;
+    const nowMs = Date.now();
+    const playing = isPlayingRef.current;
 
-    // Handle Jump Trigger
-    if (input.current.jump && !isJumping.current) {
-      input.current.jump = false;
-      isJumping.current = true;
-      jumpTime.current = state.clock.elapsedTime;
-      sound.jump();
-    }
-
-    let jumpHeight = 0;
-    if (isJumping.current) {
-      const elapsedJump = state.clock.elapsedTime - jumpTime.current;
-      const jumpDuration = 0.5;
-      if (elapsedJump < jumpDuration) {
-        jumpHeight = Math.sin((elapsedJump / jumpDuration) * Math.PI) * 0.45;
-      } else {
-        isJumping.current = false;
-      }
+    if (gateUnlocked && gateOpenStartedAt.current === null) {
+      gateOpenStartedAt.current = state.clock.elapsedTime;
+      sound.gateOpen();
     }
 
     const near = Math.abs(p.position.x - g.x) + Math.abs(p.position.z - g.y) < 0.15;
     const turnDone = Math.abs(heading.current - g.facing * (Math.PI / 2)) < 0.12;
 
-    // Turning in First-Person
-    if (input.current.turns !== 0 && near && turnDone) {
-      g.facing += Math.sign(input.current.turns);
-      input.current.turns -= Math.sign(input.current.turns);
-    }
+    // Handle Jump Trigger with Smart Forward Vault over traps
+    if (playing && input.current.jump && !isJumping.current) {
+      input.current.jump = false;
+      isJumping.current = true;
+      jumpTime.current = state.clock.elapsedTime;
+      jumpSafeUntil.current = state.clock.elapsedTime + 1.05;
+      sound.jump();
 
-    // Moving forward/backward relative to facing
-    const m = input.current.move;
-    if (m && near && turnDone && !won.current) {
-      const f = FACING[((g.facing % 4) + 4) % 4]!;
-      const d: Dir = m[1] < 0 ? f : [-f[0], -f[1]];
-      const nx = g.x + d[0];
-      const ny = g.y + d[1];
-
-      if (canMove(level, nx, ny, gateOpen)) {
-        g.x = nx;
-        g.y = ny;
-        moves.current++;
-        sound.footstep();
-
-        // Check floor traps
-        if (state.clock.elapsedTime > trapCooldown.current) {
+      // If standing in front of a clear tile (e.g. a spike trap) and not moving backward, vault 1 tile forward!
+      if (!input.current.move && near && turnDone && !won.current) {
+        const f = FACING[((g.facing % 4) + 4) % 4]!;
+        const nx = g.x + f[0];
+        const ny = g.y + f[1];
+        if (canMove(level, nx, ny, gateUnlocked)) {
+          g.x = nx;
+          g.y = ny;
+          moves.current++;
           const hit = level.traps.find((t) => t.x === nx && t.y === ny);
           if (hit) {
-            // DEFENSE: If player is currently jumping over the spikes, no damage!
-            if (isJumping.current && jumpHeight > 0.12) {
-              trapCooldown.current = state.clock.elapsedTime + 0.8;
-              onLeapTrapSuccess();
-            } else {
-              trapCooldown.current = state.clock.elapsedTime + 1.2;
-              onHitTrap(hit);
+            trapCooldown.current = state.clock.elapsedTime + 1.1;
+            onLeapTrapSuccess();
+          }
+        }
+      }
+    } else if (!playing) {
+      input.current.jump = false;
+    }
+
+    let jumpHeight = 0;
+    if (isJumping.current) {
+      const elapsedJump = state.clock.elapsedTime - jumpTime.current;
+      const jumpDuration = 0.85;
+      if (elapsedJump < jumpDuration) {
+        jumpHeight = Math.sin((elapsedJump / jumpDuration) * Math.PI) * 0.52;
+      } else {
+        isJumping.current = false;
+      }
+    }
+
+    if (playing) {
+      if (input.current.turns !== 0 && near && turnDone) {
+        g.facing += Math.sign(input.current.turns);
+        input.current.turns -= Math.sign(input.current.turns);
+      }
+
+      const m = input.current.move;
+      if (m && near && turnDone && !won.current) {
+        const f = FACING[((g.facing % 4) + 4) % 4]!;
+        const d: Dir = m[1] < 0 ? f : [-f[0], -f[1]];
+        const nx = g.x + d[0];
+        const ny = g.y + d[1];
+
+        if (!gateUnlocked && nx === level.stoneGate[0] && ny === level.stoneGate[1]) {
+          if (nowMs >= gateHintCooldown.current) {
+            gateHintCooldown.current = nowMs + 1400;
+            onGateBlocked();
+          }
+        }
+        if (canMove(level, nx, ny, gateUnlocked)) {
+          g.x = nx;
+          g.y = ny;
+          moves.current++;
+          sound.footstep();
+
+          if (state.clock.elapsedTime > trapCooldown.current) {
+            const hit = level.traps.find((t) => t.x === nx && t.y === ny);
+            if (hit) {
+              if (isJumping.current || state.clock.elapsedTime < jumpSafeUntil.current) {
+                trapCooldown.current = state.clock.elapsedTime + 1.1;
+                onLeapTrapSuccess();
+              } else {
+                trapCooldown.current = state.clock.elapsedTime + 1.2;
+                onHitTrap(hit);
+              }
             }
           }
         }
@@ -224,131 +489,285 @@ function Scene({
 
     // Smooth movement interpolation
     const k = 1 - Math.exp(-MOVE_SPEED * dt);
+    const prevPx = p.position.x;
+    const prevPz = p.position.z;
     p.position.x += (g.x - p.position.x) * k;
     p.position.z += (g.y - p.position.z) * k;
-    p.position.y = 0.35 + jumpHeight + Math.sin(state.clock.elapsedTime * 4) * 0.03;
-    heading.current += (g.facing * (Math.PI / 2) - heading.current) * (1 - Math.exp(-TURN_SPEED * dt));
+    const moveDelta = Math.hypot(p.position.x - prevPx, p.position.z - prevPz);
+    if (moveDelta > 0.002) {
+      walkBobPhase.current += moveDelta * 6.5;
+    }
+    const headBob =
+      Math.sin(walkBobPhase.current) * 0.025 + Math.sin(state.clock.elapsedTime * 2.5) * 0.008;
+    p.position.y = 0.35 + jumpHeight + headBob;
+    heading.current +=
+      (g.facing * (Math.PI / 2) - heading.current) * (1 - Math.exp(-TURN_SPEED * dt));
 
-    // STRICT FIRST PERSON CAMERA WITH JUMP HEIGHT
+    // Camera Shake on damage or gate rumble
+    let shakeX = 0;
+    let shakeY = 0;
+    if (nowMs < cameraShakeUntilRef.current) {
+      const intensity = Math.min(1, (cameraShakeUntilRef.current - nowMs) / 450) * 0.045;
+      shakeX = (Math.random() - 0.5) * intensity;
+      shakeY = (Math.random() - 0.5) * intensity;
+    }
+
+    // First-person camera
     const fx = Math.sin(heading.current);
     const fz = -Math.cos(heading.current);
-    camera.position.set(p.position.x, 0.65 + jumpHeight, p.position.z);
-    camera.lookAt(p.position.x + fx, 0.65 + jumpHeight, p.position.z + fz);
+    const rx = Math.cos(heading.current);
+    const rz = Math.sin(heading.current);
+    const eyeY = 0.68 + jumpHeight + headBob + shakeY;
+    camera.position.set(p.position.x + shakeX, eyeY, p.position.z);
+    camera.lookAt(p.position.x + fx + shakeX, eyeY - 0.02, p.position.z + fz);
 
-    // Dynamic torch decay, flicker & blinding flash wave
-    const oilFrac = Math.max(0.08, torchOil / 100);
-    const flicker = 1 + Math.sin(state.clock.elapsedTime * 15) * 0.06;
+    // Position 3D Held Torch in lower-right foreground
+    if (heldTorch.current) {
+      const sway = Math.sin(walkBobPhase.current * 0.5) * 0.015;
+      heldTorch.current.position.set(
+        p.position.x + fx * 0.36 + rx * 0.22,
+        eyeY - 0.22 + sway,
+        p.position.z + fz * 0.36 + rz * 0.22,
+      );
+      heldTorch.current.rotation.set(0.22, -heading.current, -0.16);
+    }
+
+    // Dynamic Torch, Fog & Ambient updates directly in Three.js (zero React re-renders!)
+    const oilFrac = Math.max(0.1, torchOilRef.current / 100);
+    const flashing = isFlashingRef.current;
+    const flicker =
+      1 +
+      Math.sin(state.clock.elapsedTime * 16) * 0.05 +
+      Math.sin(state.clock.elapsedTime * 29) * 0.03;
+
+    if (flameMesh.current) {
+      const fScale = flashing ? 1.9 : Math.max(0.35, oilFrac) * flicker;
+      flameMesh.current.scale.set(fScale, fScale * 1.25, fScale);
+    }
+
     if (torch.current) {
-      torch.current.position.set(p.position.x, 0.7 + jumpHeight, p.position.z);
-      if (isFlashing) {
-        torch.current.intensity = 55;
-        torch.current.distance = 16;
-        torch.current.color.set("#fff0aa");
+      torch.current.position.set(
+        p.position.x + fx * 0.25 + rx * 0.14,
+        eyeY - 0.02,
+        p.position.z + fz * 0.25 + rz * 0.14,
+      );
+      if (flashing) {
+        torch.current.intensity = 65;
+        torch.current.distance = 18;
+        torch.current.color.set("#fff4bd");
       } else {
-        torch.current.intensity = 18 * oilFrac * flicker;
-        torch.current.distance = Math.max(3.5, 9 * oilFrac);
-        torch.current.color.set("#ff8e36");
+        torch.current.intensity = 22 * oilFrac * flicker;
+        torch.current.distance = Math.max(4.5, 11 * oilFrac);
+        torch.current.color.set(level.theme.accentColor);
       }
     }
 
-    // Stone Gate sliding down when unlocked
+    if (fogRef.current) {
+      fogRef.current.near = Math.max(1.2, 2.8 * oilFrac);
+      fogRef.current.far = Math.max(4.2, flashing ? 17 : 10.5 * oilFrac);
+    }
+    if (ambientRef.current) {
+      ambientRef.current.intensity = Math.max(0.08, (flashing ? 0.85 : 0.22) * oilFrac);
+    }
+
+    // Flicker wall braziers
+    brazierLights.current.forEach((bl, idx) => {
+      if (!bl) return;
+      bl.intensity = 4.5 + Math.sin(state.clock.elapsedTime * 11 + idx * 1.7) * 1.1;
+    });
+
+    // Rise the stone gate after the key and every ankh are collected.
     if (stoneGateMesh.current) {
-      const targetY = gateOpen ? -WALL_H : WALL_H / 2;
+      const targetY = gateUnlocked ? WALL_H * 1.75 : WALL_H / 2;
       stoneGateMesh.current.position.y = THREE.MathUtils.lerp(
         stoneGateMesh.current.position.y,
         targetY,
-        dt * 3,
+        dt * 2.4,
       );
     }
 
+    const gateOpenElapsed =
+      gateOpenStartedAt.current === null
+        ? null
+        : state.clock.elapsedTime - gateOpenStartedAt.current;
+    gateSandRefs.current.forEach((grain, index) => {
+      if (!grain) return;
+      if (gateOpenElapsed === null || gateOpenElapsed > 3.2) {
+        grain.visible = false;
+        return;
+      }
+      const fall = (gateOpenElapsed * 1.8 + index * 0.13) % 1;
+      grain.visible = true;
+      grain.position.set(
+        Math.sin(index * 12.4) * 0.48,
+        1.9 - fall * 1.8,
+        Math.cos(index * 7.6) * 0.46,
+      );
+    });
+
     // Scarab Key collection & rotation
     if (keyMesh.current) {
-      if (!hasKey && g.x === level.scarabKey[0] && g.y === level.scarabKey[1]) {
+      if (playing && !g.hasKey && g.x === level.scarabKey[0] && g.y === level.scarabKey[1]) {
         g.hasKey = true;
-        sound.key();
-        sound.gateOpen();
+        playPickupSounds(() => sound.key());
         onCollectKey();
       }
       keyMesh.current.visible = !g.hasKey;
-      keyMesh.current.rotation.y = state.clock.elapsedTime * 2.5;
-      keyMesh.current.position.y = 0.5 + Math.sin(state.clock.elapsedTime * 3) * 0.08;
+      keyMesh.current.rotation.y = state.clock.elapsedTime * 2.4;
+      keyMesh.current.position.y = 0.52 + Math.sin(state.clock.elapsedTime * 3) * 0.08;
     }
 
     // Shield Amulet of Ra collection
     if (shieldMesh.current) {
-      if (!hasShield && g.x === level.shieldAmulet[0] && g.y === level.shieldAmulet[1]) {
+      if (
+        playing &&
+        !g.hasShield &&
+        g.x === level.shieldAmulet[0] &&
+        g.y === level.shieldAmulet[1]
+      ) {
         g.hasShield = true;
-        sound.shieldPickup();
+        playPickupSounds(() => sound.shieldPickup());
         onCollectShield();
       }
       shieldMesh.current.visible = !g.hasShield;
-      shieldMesh.current.rotation.y = state.clock.elapsedTime * 3;
-      shieldMesh.current.position.y = 0.45 + Math.sin(state.clock.elapsedTime * 2.5) * 0.06;
+      shieldMesh.current.rotation.y = state.clock.elapsedTime * 2.8;
+      shieldMesh.current.position.y = 0.48 + Math.sin(state.clock.elapsedTime * 2.5) * 0.06;
     }
 
     // Oil Jars collection
     level.oilJars.forEach(([ox, oy], i) => {
       const jar = oilRefs.current[i];
       if (!jar) return;
-      if (!g.collectedOil.has(i) && g.x === ox && g.y === oy) {
+      if (playing && !g.collectedOil.has(i) && g.x === ox && g.y === oy) {
         g.collectedOil.add(i);
-        sound.oilPickup();
+        playPickupSounds(() => sound.oilPickup());
         onCollectOil(i);
       }
       jar.visible = !g.collectedOil.has(i);
-      jar.rotation.y = state.clock.elapsedTime * 2;
+      jar.rotation.y = state.clock.elapsedTime * 1.8;
+    });
+
+    // Each ancient papyrus grants one Spirit Guide use.
+    level.spiritBooks.forEach(([bx, by], i) => {
+      const book = spiritBookRefs.current[i];
+      if (!book) return;
+      if (playing && !g.collectedSpiritBooks.has(i) && g.x === bx && g.y === by) {
+        g.collectedSpiritBooks.add(i);
+        playPickupSounds(() => sound.ankh());
+        onCollectGuideBook();
+      }
+      const collected = g.collectedSpiritBooks.has(i);
+      book.visible = !collected;
+      book.rotation.y = Math.sin(state.clock.elapsedTime * 0.8 + i) * 0.12;
+      book.position.y = 0.4 + Math.sin(state.clock.elapsedTime * 2.2 + i) * 0.08;
     });
 
     // Ankhs collection
     level.ankhs.forEach(([ax, ay], i) => {
       const a = ankhRefs.current[i];
       if (!a) return;
-      if (!g.collected.has(i) && ax === g.x && ay === g.y) {
+      if (playing && !g.collected.has(i) && ax === g.x && ay === g.y) {
         g.collected.add(i);
-        sound.ankh();
+        playPickupSounds(() => sound.ankh());
         onCollectAnkh(g.collected.size);
       }
       const gone = g.collected.has(i);
       a.scale.setScalar(THREE.MathUtils.lerp(a.scale.x, gone ? 0 : 1, k));
-      a.rotation.y = state.clock.elapsedTime * 1.5;
-      a.position.y = 0.55 + Math.sin(state.clock.elapsedTime * 2 + i) * 0.08;
+      a.rotation.y = state.clock.elapsedTime * 1.6;
+      a.position.y = 0.58 + Math.sin(state.clock.elapsedTime * 2 + i) * 0.08;
     });
 
-    // Anubis Shadow / Enemy smooth movement & proximity collision
-    if (enemyMesh.current) {
-      const isStunned = state.clock.elapsedTime < enemyStunnedUntil;
-      enemyRenderPos.current.x += (g.enemyX - enemyRenderPos.current.x) * (dt * (isStunned ? 1 : 4));
-      enemyRenderPos.current.z += (g.enemyY - enemyRenderPos.current.z) * (dt * (isStunned ? 1 : 4));
-      enemyMesh.current.position.set(
-        enemyRenderPos.current.x,
-        0.5 + Math.sin(state.clock.elapsedTime * (isStunned ? 1 : 3)) * 0.05,
-        enemyRenderPos.current.z,
-      );
-
-      const distToPlayer = Math.hypot(p.position.x - enemyRenderPos.current.x, p.position.z - enemyRenderPos.current.z);
-      // Guard lookAt against zero-distance division by zero (which causes matrix NaN and freezes WebGL)
-      if (distToPlayer > 0.15) {
-        enemyMesh.current.lookAt(p.position.x, 0.5, p.position.z);
+    // Ceiling-stone traps warn first, then fall and can hit a player on that tile.
+    level.fallingTraps.forEach(([x, y], i) => {
+      const stone = fallingStoneRefs.current[i];
+      const warning = fallingWarningRefs.current[i];
+      if (!stone || !warning) return;
+      const cycleLength = 8;
+      const cycleTime = state.clock.elapsedTime + i * 2.15;
+      const phase = cycleTime % cycleLength;
+      const cycleNumber = Math.floor(cycleTime / cycleLength);
+      const warningActive = phase >= 4.9 && phase < 5.8;
+      const fallingActive = phase >= 5.8 && phase < 6.65;
+      warning.visible = warningActive;
+      if (warningActive) {
+        const pulse = 0.86 + Math.sin(state.clock.elapsedTime * 12) * 0.12;
+        warning.scale.setScalar(pulse);
+      }
+      stone.visible = fallingActive;
+      if (fallingActive) {
+        const fallProgress = (phase - 5.8) / 0.85;
+        stone.position.set(x, 2.8 - fallProgress * 2.35, y);
       }
 
       if (
-        distToPlayer < 0.65 &&
-        state.clock.elapsedTime > enemyCooldown.current &&
+        playing &&
+        phase >= 6.35 &&
+        phase < 6.65 &&
+        g.x === x &&
+        g.y === y &&
+        !isJumping.current &&
+        state.clock.elapsedTime >= jumpSafeUntil.current &&
+        fallingTrapHitCycles.current[i] !== cycleNumber
+      ) {
+        fallingTrapHitCycles.current[i] = cycleNumber;
+        onHitFallingRock();
+      }
+    });
+
+    // Anubis Shadows smooth movement & collision (no clock mismatch, fast recoil when stunned!)
+    g.enemies.forEach((enemy, idx) => {
+      const mesh = enemyMeshes.current[idx];
+      const renderPos = enemyRenderPositions.current[idx];
+      if (!mesh || !renderPos) return;
+
+      const isStunned = nowMs < enemy.stunnedUntil;
+      const lerpSpeed = isStunned ? 9 : 4.5;
+      renderPos.x += (enemy.x - renderPos.x) * Math.min(1, dt * lerpSpeed);
+      renderPos.z += (enemy.y - renderPos.z) * Math.min(1, dt * lerpSpeed);
+
+      mesh.position.set(
+        renderPos.x,
+        0.58 +
+          Math.sin(state.clock.elapsedTime * (isStunned ? 10 : 3.2) + idx) *
+            (isStunned ? 0.02 : 0.06),
+        renderPos.z,
+      );
+
+      const stunRing = enemyStunRings.current[idx];
+      if (stunRing) {
+        stunRing.visible = isStunned;
+        stunRing.rotation.z = state.clock.elapsedTime * 4;
+      }
+
+      const distToPlayer = Math.hypot(p.position.x - renderPos.x, p.position.z - renderPos.z);
+      if (distToPlayer > 0.2) {
+        mesh.lookAt(p.position.x, 0.58, p.position.z);
+      }
+
+      if (
+        playing &&
+        distToPlayer < 0.62 &&
+        nowMs > enemy.hitCooldownUntil &&
         !won.current &&
         !isStunned
       ) {
-        enemyCooldown.current = state.clock.elapsedTime + 2.5;
-        onHitEnemy();
+        enemy.hitCooldownUntil = nowMs + 2500;
+        onHitEnemy(idx);
       }
-    }
+    });
 
     // Exit portal activation
-    const open = g.collected.size === level.ankhs.length && gateOpen;
+    const open = gateUnlocked;
     if (door.current) {
       const mat = door.current.material as THREE.MeshStandardMaterial;
-      mat.emissiveIntensity = open ? 1.5 + Math.sin(state.clock.elapsedTime * 4) * 0.5 : 0.05;
+      mat.emissiveIntensity = open ? 1.8 + Math.sin(state.clock.elapsedTime * 4) * 0.6 : 0.08;
     }
-    if (open && !won.current && g.x === level.exit[0] && g.y === level.exit[1]) {
+    if (portalHalo.current) {
+      portalHalo.current.visible = open;
+      portalHalo.current.rotation.z = state.clock.elapsedTime * 2;
+      portalHalo.current.position.y = 0.72 + Math.sin(state.clock.elapsedTime * 3) * 0.06;
+    }
+    if (playing && open && !won.current && g.x === level.exit[0] && g.y === level.exit[1]) {
       won.current = true;
       sound.chamberCleared();
       onWin();
@@ -356,165 +775,512 @@ function Scene({
   });
 
   const c = (level.size - 1) / 2;
-  const gold = { color: "#ffc93c", metalness: 1, roughness: 0.2, emissive: "#a06000", emissiveIntensity: 0.7 };
-  const oilFrac = Math.max(0.08, torchOil / 100);
+  const gateFaces = [
+    { position: [0, 0, 0.49] as [number, number, number], rotation: 0 },
+    { position: [0, 0, -0.49] as [number, number, number], rotation: Math.PI },
+    { position: [0.49, 0, 0] as [number, number, number], rotation: Math.PI / 2 },
+    { position: [-0.49, 0, 0] as [number, number, number], rotation: -Math.PI / 2 },
+  ];
+  const goldMat = {
+    color: "#ffd24c",
+    metalness: 0.95,
+    roughness: 0.22,
+    emissive: "#a06000",
+    emissiveIntensity: 0.65,
+  };
 
   return (
     <>
-      <color attach="background" args={["#0c0603"]} />
-      <fog attach="fog" args={["#0c0603", Math.max(1, 2.5 * oilFrac), Math.max(3, isFlashing ? 15 : 9 * oilFrac)]} />
-      <ambientLight intensity={Math.max(0.05, (isFlashing ? 0.8 : 0.18) * oilFrac)} color="#ffcf90" />
-      <pointLight ref={torch} intensity={18} distance={8} color="#ff8e36" />
-      <Environment resolution={32}>
-        <Lightformer intensity={0.8 * oilFrac} color="#ffcf8a" position={[0, 4, 0]} scale={[10, 10, 1]} rotation-x={Math.PI / 2} />
+      <color attach="background" args={[level.theme.fogColor]} />
+      <fog ref={fogRef} attach="fog" args={[level.theme.fogColor, 2.8, 10.5]} />
+      <ambientLight ref={ambientRef} intensity={0.22} color="#ffcf90" />
+      <hemisphereLight args={["#6e4c2a", "#190d05", 0.35]} />
+      <pointLight
+        ref={torch}
+        intensity={22}
+        distance={11}
+        decay={1.6}
+        color={level.theme.accentColor}
+        castShadow
+      />
+
+      {/* Static baked environment reflection (frames=1 prevents per-second WebGL cubemap stalls) */}
+      <Environment frames={1} resolution={32}>
+        <Lightformer
+          intensity={0.9}
+          color="#ffcf8a"
+          position={[0, 4, 0]}
+          scale={[10, 10, 1]}
+          rotation-x={Math.PI / 2}
+        />
       </Environment>
 
+      {/* Atmospheric floating tomb dust */}
+      <DustMotes size={level.size} />
+
+      {/* First-Person Held Torch */}
+      <group ref={heldTorch}>
+        <mesh position={[0, -0.14, 0]} rotation={[0.1, 0, 0]}>
+          <cylinderGeometry args={[0.018, 0.014, 0.3, 8]} />
+          <meshStandardMaterial color="#4a2b13" roughness={0.9} />
+        </mesh>
+        <mesh position={[0, 0.02, 0]}>
+          <cylinderGeometry args={[0.036, 0.022, 0.06, 8]} />
+          <meshStandardMaterial color="#555" metalness={0.85} roughness={0.4} />
+        </mesh>
+        <mesh ref={flameMesh} position={[0, 0.09, 0]}>
+          <coneGeometry args={[0.035, 0.11, 8]} />
+          <meshStandardMaterial
+            color="#ffea75"
+            emissive="#ff6d00"
+            emissiveIntensity={2.8}
+            transparent
+            opacity={0.92}
+          />
+        </mesh>
+      </group>
+
       {/* Floor */}
-      <mesh rotation-x={-Math.PI / 2} position={[c, 0, c]}>
+      <mesh rotation-x={-Math.PI / 2} position={[c, 0, c]} receiveShadow>
         <planeGeometry args={[level.size, level.size]} />
-        <meshStandardMaterial map={floorTex} roughness={0.95} />
+        <meshStandardMaterial
+          map={floorTex.map}
+          bumpMap={floorTex.bumpMap}
+          bumpScale={0.03}
+          roughness={0.94}
+        />
+      </mesh>
+
+      {/* Enclosed Tomb Ceiling */}
+      <mesh rotation-x={Math.PI / 2} position={[c, WALL_H, c]}>
+        <planeGeometry args={[level.size, level.size]} />
+        <meshStandardMaterial
+          map={ceilingTex.map}
+          bumpMap={ceilingTex.bumpMap}
+          bumpScale={0.04}
+          roughness={0.96}
+        />
       </mesh>
 
       {/* Maze Walls */}
-      <instancedMesh key={walls.length} ref={inst} args={[undefined, undefined, walls.length]}>
+      <instancedMesh
+        key={walls.length}
+        ref={inst}
+        args={[undefined, undefined, walls.length]}
+        castShadow
+        receiveShadow
+      >
         <boxGeometry args={[1, WALL_H, 1]} />
-        <meshStandardMaterial map={wallTex} roughness={0.85} />
+        <meshStandardMaterial
+          map={wallTex.map}
+          bumpMap={wallTex.bumpMap}
+          bumpScale={0.045}
+          roughness={0.85}
+        />
       </instancedMesh>
 
-      {/* Stone Gate */}
-      <mesh
-        ref={stoneGateMesh}
-        position={[level.stoneGate[0], WALL_H / 2, level.stoneGate[1]]}
-      >
-        <boxGeometry args={[0.96, WALL_H, 0.96]} />
-        <meshStandardMaterial color="#4a3728" roughness={0.6} metalness={0.4} />
-      </mesh>
+      {/* Wall / Corridor Braziers */}
+      {level.braziers.map(([bx, by], i) => (
+        <group key={`brazier-${i}`} position={[bx, 0, by]}>
+          <mesh position={[0.36, 0.25, 0.36]}>
+            <cylinderGeometry args={[0.09, 0.06, 0.5, 8]} />
+            <meshStandardMaterial color="#3c2a1e" metalness={0.6} roughness={0.6} />
+          </mesh>
+          <mesh position={[0.36, 0.55, 0.36]}>
+            <sphereGeometry args={[0.06, 8, 8]} />
+            <meshStandardMaterial color="#ffca28" emissive="#ff6f00" emissiveIntensity={2.2} />
+          </mesh>
+          <pointLight
+            ref={(el) => {
+              brazierLights.current[i] = el;
+            }}
+            position={[0.36, 0.65, 0.36]}
+            intensity={4.5}
+            distance={3.8}
+            decay={2}
+            color="#ff8a2b"
+          />
+        </group>
+      ))}
 
-      {/* Scarab Key */}
-      <group
-        ref={keyMesh}
-        position={[level.scarabKey[0], 0.5, level.scarabKey[1]]}
-      >
+      {/* Heavy Carved Stone Gate */}
+      <group ref={stoneGateMesh} position={[level.stoneGate[0], WALL_H / 2, level.stoneGate[1]]}>
+        <mesh castShadow receiveShadow>
+          <boxGeometry args={[0.96, WALL_H, 0.96]} />
+          <meshStandardMaterial
+            color="#b77a42"
+            roughness={0.78}
+            metalness={0.12}
+            bumpMap={wallTex.bumpMap}
+            bumpScale={0.03}
+          />
+        </mesh>
+        {gateFaces.map((face, index) => (
+          <group key={`gate-face-${index}`} position={face.position} rotation-y={face.rotation}>
+            <mesh position={[0, 0, 0.025]}>
+              <boxGeometry args={[0.66, 1.34, 0.035]} />
+              <meshStandardMaterial color="#75421e" roughness={0.82} />
+            </mesh>
+            {[-0.39, 0.39].map((x) => (
+              <mesh key={`gate-pillar-${x}`} position={[x, 0, 0.055]}>
+                <boxGeometry args={[0.09, 1.54, 0.09]} />
+                <meshStandardMaterial {...goldMat} />
+              </mesh>
+            ))}
+            {[-0.75, 0.75].map((y) => (
+              <mesh key={`gate-lintel-${y}`} position={[0, y, 0.055]}>
+                <boxGeometry args={[0.86, 0.09, 0.09]} />
+                <meshStandardMaterial {...goldMat} />
+              </mesh>
+            ))}
+            <mesh position={[0, 0.08, 0.085]}>
+              <torusGeometry args={[0.2, 0.035, 8, 18]} />
+              <meshStandardMaterial {...goldMat} />
+            </mesh>
+            <mesh position={[0, 0.08, 0.075]}>
+              <sphereGeometry args={[0.085, 12, 10]} />
+              <meshStandardMaterial
+                color="#19c7ce"
+                metalness={0.8}
+                emissive="#087780"
+                emissiveIntensity={0.7}
+              />
+            </mesh>
+            <mesh position={[0, 0.48, 0.085]}>
+              <torusGeometry args={[0.075, 0.018, 6, 12]} />
+              <meshStandardMaterial {...goldMat} />
+            </mesh>
+            {[-0.18, 0, 0.18].map((x) => (
+              <mesh key={`gate-glyph-${x}`} position={[x, -0.43, 0.085]}>
+                <boxGeometry args={[0.028, 0.14, 0.025]} />
+                <meshStandardMaterial {...goldMat} />
+              </mesh>
+            ))}
+          </group>
+        ))}
+      </group>
+      <group position={[level.stoneGate[0], 0, level.stoneGate[1]]}>
+        {Array.from({ length: 18 }, (_, index) => (
+          <mesh
+            key={`gate-sand-${index}`}
+            ref={(mesh) => {
+              gateSandRefs.current[index] = mesh;
+            }}
+            visible={false}
+          >
+            <sphereGeometry args={[0.035 + (index % 3) * 0.008, 5, 5]} />
+            <meshStandardMaterial color="#d8b47a" roughness={1} />
+          </mesh>
+        ))}
+      </group>
+
+      {/* Winged Scarab Key */}
+      <group ref={keyMesh} position={[level.scarabKey[0], 0.52, level.scarabKey[1]]} scale={0.58}>
         <mesh>
-          <sphereGeometry args={[0.16, 16, 12]} />
-          <meshStandardMaterial color="#00bcd4" metalness={0.8} roughness={0.2} emissive="#00838f" emissiveIntensity={0.8} />
+          <sphereGeometry args={[0.14, 16, 12]} />
+          <meshStandardMaterial
+            color="#00d8f0"
+            metalness={0.8}
+            roughness={0.18}
+            emissive="#0097a7"
+            emissiveIntensity={1.1}
+          />
         </mesh>
         <mesh rotation-x={Math.PI / 2}>
-          <torusGeometry args={[0.22, 0.03, 8, 16]} />
-          <meshStandardMaterial color="#ffd700" metalness={1} roughness={0.1} />
+          <torusGeometry args={[0.22, 0.03, 8, 20]} />
+          <meshStandardMaterial
+            color="#ffd700"
+            metalness={1}
+            roughness={0.15}
+            emissive="#a67c00"
+            emissiveIntensity={0.4}
+          />
         </mesh>
+        <mesh position={[0.22, 0, 0]} rotation={[0, 0, -0.25]}>
+          <boxGeometry args={[0.2, 0.02, 0.1]} />
+          <meshStandardMaterial {...goldMat} />
+        </mesh>
+        <mesh position={[-0.22, 0, 0]} rotation={[0, 0, 0.25]}>
+          <boxGeometry args={[0.2, 0.02, 0.1]} />
+          <meshStandardMaterial {...goldMat} />
+        </mesh>
+        <pointLight intensity={1.8} distance={2.5} color="#00e5ff" />
       </group>
 
-      {/* Golden Shield Amulet of Ra */}
-      <group
-        ref={shieldMesh}
-        position={[level.shieldAmulet[0], 0.45, level.shieldAmulet[1]]}
-      >
+      {/* Golden Sun Shield Amulet of Ra */}
+      <group ref={shieldMesh} position={[level.shieldAmulet[0], 0.48, level.shieldAmulet[1]]}>
+        <mesh rotation-x={Math.PI / 2}>
+          <cylinderGeometry args={[0.18, 0.18, 0.05, 16]} />
+          <meshStandardMaterial
+            color="#ffc107"
+            metalness={1}
+            roughness={0.2}
+            emissive="#ff9800"
+            emissiveIntensity={0.85}
+          />
+        </mesh>
         <mesh>
-          <cylinderGeometry args={[0.16, 0.16, 0.05, 16]} />
-          <meshStandardMaterial color="#ffc107" metalness={1} roughness={0.2} emissive="#ff9800" emissiveIntensity={0.8} />
-        </mesh>
-        <mesh position={[0, 0.05, 0]}>
           <sphereGeometry args={[0.08, 12, 8]} />
-          <meshStandardMaterial color="#00e5ff" emissive="#00b0ff" emissiveIntensity={1} />
+          <meshStandardMaterial color="#00e5ff" emissive="#00b0ff" emissiveIntensity={1.4} />
         </mesh>
+        <pointLight intensity={1.6} distance={2.4} color="#ffd54f" />
       </group>
 
-      {/* Floor Traps (Spikes / Pressure Plates) */}
+      {/* Floor Traps (Spikes & Dart Plates) */}
       {level.traps.map((t, idx) => (
         <group key={`trap-${idx}`} position={[t.x, 0.02, t.y]}>
           <mesh rotation-x={-Math.PI / 2}>
-            <planeGeometry args={[0.8, 0.8]} />
-            <meshStandardMaterial color="#5c2016" roughness={0.9} />
+            <planeGeometry args={[0.82, 0.82]} />
+            <meshStandardMaterial
+              color={t.type === "dart" ? "#4e1e26" : "#5c2016"}
+              roughness={0.85}
+              metalness={0.25}
+            />
           </mesh>
-          {/* Spikes */}
+          <mesh rotation-x={-Math.PI / 2} position={[0, 0.005, 0]}>
+            <ringGeometry args={[0.3, 0.36, 4]} />
+            <meshStandardMaterial color="#b07d3b" emissive="#7f2d00" emissiveIntensity={0.4} />
+          </mesh>
           {[-0.2, 0, 0.2].map((sx) =>
             [-0.2, 0, 0.2].map((sy) => (
-              <mesh key={`${sx}-${sy}`} position={[sx, 0.08, sy]}>
-                <coneGeometry args={[0.03, 0.16, 6]} />
-                <meshStandardMaterial color="#9e9e9e" metalness={0.9} roughness={0.3} />
+              <mesh key={`${sx}-${sy}`} position={[sx, 0.09, sy]}>
+                <coneGeometry args={[0.032, 0.18, 6]} />
+                <meshStandardMaterial color="#c4c4c4" metalness={0.92} roughness={0.25} />
               </mesh>
             )),
           )}
         </group>
       ))}
 
-      {/* Oil Jars */}
-      {level.oilJars.map(([ox, oy], i) => (
-        <group key={`oil-${i}`} position={[ox, 0.25, oy]} ref={(gr) => { oilRefs.current[i] = gr; }}>
-          <mesh>
-            <cylinderGeometry args={[0.08, 0.12, 0.35, 12]} />
-            <meshStandardMaterial color="#d4a373" roughness={0.8} />
+      {/* Falling ceiling stones: the floor marker warns before each drop. */}
+      {level.fallingTraps.map(([x, y], index) => (
+        <group key={`falling-stone-${index}`}>
+          <mesh
+            ref={(mesh) => {
+              fallingWarningRefs.current[index] = mesh;
+            }}
+            rotation-x={-Math.PI / 2}
+            position={[x, 0.035, y]}
+            visible={false}
+          >
+            <ringGeometry args={[0.28, 0.39, 8]} />
+            <meshStandardMaterial
+              color="#ff5c35"
+              emissive="#d52c12"
+              emissiveIntensity={1.2}
+              transparent
+              opacity={0.9}
+            />
           </mesh>
-          <mesh position={[0, 0.22, 0]}>
-            <sphereGeometry args={[0.06, 10, 8]} />
-            <meshStandardMaterial color="#ff9800" emissive="#ff5722" emissiveIntensity={1.2} />
+          <group
+            ref={(group) => {
+              fallingStoneRefs.current[index] = group;
+            }}
+            position={[x, 2.8, y]}
+            visible={false}
+          >
+            <mesh castShadow>
+              <dodecahedronGeometry args={[0.42, 0]} />
+              <meshStandardMaterial color="#88603f" roughness={0.95} />
+            </mesh>
+            <mesh position={[0.18, 0.15, 0.24]}>
+              <dodecahedronGeometry args={[0.16, 0]} />
+              <meshStandardMaterial color="#a77b52" roughness={1} />
+            </mesh>
+          </group>
+        </group>
+      ))}
+
+      {/* Terracotta Oil Jars */}
+      {level.oilJars.map(([ox, oy], i) => (
+        <group
+          key={`oil-${i}`}
+          position={[ox, 0.25, oy]}
+          ref={(gr) => {
+            oilRefs.current[i] = gr;
+          }}
+        >
+          <mesh position={[0, -0.05, 0]}>
+            <cylinderGeometry args={[0.11, 0.08, 0.24, 12]} />
+            <meshStandardMaterial color="#c27d48" roughness={0.78} />
+          </mesh>
+          <mesh position={[0, 0.1, 0]}>
+            <cylinderGeometry args={[0.06, 0.11, 0.1, 12]} />
+            <meshStandardMaterial color="#a86434" roughness={0.75} />
+          </mesh>
+          <mesh position={[0, 0.2, 0]}>
+            <sphereGeometry args={[0.055, 10, 8]} />
+            <meshStandardMaterial color="#ffb300" emissive="#ff6d00" emissiveIntensity={1.6} />
           </mesh>
         </group>
       ))}
 
-      {/* Anubis Shadow / Enemy */}
-      <group ref={enemyMesh} position={[level.enemyStart[0], 0.6, level.enemyStart[1]]}>
-        <mesh position={[0, 0, 0]}>
-          <capsuleGeometry args={[0.18, 0.7, 8, 16]} />
-          <meshStandardMaterial color="#0a0503" roughness={0.9} metalness={0.1} />
-        </mesh>
-        {/* Glowing Jackal Eyes */}
-        <mesh position={[0.08, 0.28, 0.16]}>
-          <sphereGeometry args={[0.03, 8, 8]} />
-          <meshStandardMaterial color="#ff1744" emissive="#d50000" emissiveIntensity={2} />
-        </mesh>
-        <mesh position={[-0.08, 0.28, 0.16]}>
-          <sphereGeometry args={[0.03, 8, 8]} />
-          <meshStandardMaterial color="#ff1744" emissive="#d50000" emissiveIntensity={2} />
-        </mesh>
-      </group>
+      {/* Anubis Shadow Specters (Supports Multiple Enemies on Higher Levels) */}
+      {level.enemies.map(([ex, ey], idx) => (
+        <group
+          key={`enemy-${level.chamberNumber}-${idx}`}
+          ref={(gr) => {
+            enemyMeshes.current[idx] = gr;
+          }}
+          position={[ex, 0.58, ey]}
+        >
+          {/* Shadow Cloaked Body */}
+          <mesh position={[0, -0.05, 0]}>
+            <coneGeometry args={[0.24, 0.9, 12]} />
+            <meshStandardMaterial
+              color="#0b0608"
+              roughness={0.85}
+              metalness={0.2}
+              emissive="#1c0208"
+              emissiveIntensity={0.6}
+            />
+          </mesh>
+          {/* Jackal Head */}
+          <mesh position={[0, 0.36, 0.02]}>
+            <boxGeometry args={[0.18, 0.2, 0.2]} />
+            <meshStandardMaterial color="#12090d" roughness={0.7} metalness={0.3} />
+          </mesh>
+          {/* Jackal Snout */}
+          <mesh position={[0, 0.32, 0.16]}>
+            <boxGeometry args={[0.1, 0.1, 0.16]} />
+            <meshStandardMaterial color="#170b10" roughness={0.7} />
+          </mesh>
+          {/* Tall Pointed Jackal Ears */}
+          <mesh position={[0.065, 0.54, 0]} rotation={[0, 0, -0.08]}>
+            <coneGeometry args={[0.035, 0.22, 4]} />
+            <meshStandardMaterial color="#1a0d12" roughness={0.6} />
+          </mesh>
+          <mesh position={[-0.065, 0.54, 0]} rotation={[0, 0, 0.08]}>
+            <coneGeometry args={[0.035, 0.22, 4]} />
+            <meshStandardMaterial color="#1a0d12" roughness={0.6} />
+          </mesh>
+          {/* Golden Anubis Collar */}
+          <mesh position={[0, 0.22, 0]} rotation-x={Math.PI / 2}>
+            <torusGeometry args={[0.14, 0.022, 8, 16]} />
+            <meshStandardMaterial {...goldMat} />
+          </mesh>
+          {/* Glowing Crimson Eyes */}
+          <mesh position={[0.048, 0.38, 0.13]}>
+            <sphereGeometry args={[0.024, 8, 8]} />
+            <meshStandardMaterial color="#ff1744" emissive="#ff002b" emissiveIntensity={3} />
+          </mesh>
+          <mesh position={[-0.048, 0.38, 0.13]}>
+            <sphereGeometry args={[0.024, 8, 8]} />
+            <meshStandardMaterial color="#ff1744" emissive="#ff002b" emissiveIntensity={3} />
+          </mesh>
+          {/* Stun Halo when blinded */}
+          <mesh
+            ref={(el) => {
+              enemyStunRings.current[idx] = el;
+            }}
+            position={[0, 0.65, 0]}
+            rotation-x={Math.PI / 2}
+            visible={false}
+          >
+            <torusGeometry args={[0.22, 0.02, 8, 20]} />
+            <meshStandardMaterial color="#fff59d" emissive="#ffd600" emissiveIntensity={2.5} />
+          </mesh>
+          {/* Eerie Red Aura Light */}
+          <pointLight intensity={1.6} distance={3.4} decay={2} color="#ff1744" />
+        </group>
+      ))}
 
       {/* Sacred Ankhs */}
       {level.ankhs.map(([x, y], i) => (
-        <group key={`${level.size}-${i}`} position={[x, 0.55, y]} ref={(gr) => { ankhRefs.current[i] = gr; }}>
+        <group
+          key={`${level.size}-${i}`}
+          position={[x, 0.58, y]}
+          ref={(gr) => {
+            ankhRefs.current[i] = gr;
+          }}
+        >
           <mesh position={[0, 0.18, 0]}>
             <torusGeometry args={[0.1, 0.035, 8, 16]} />
-            <meshStandardMaterial {...gold} />
+            <meshStandardMaterial {...goldMat} />
           </mesh>
           <mesh position={[0, -0.08, 0]}>
             <boxGeometry args={[0.06, 0.32, 0.06]} />
-            <meshStandardMaterial {...gold} />
+            <meshStandardMaterial {...goldMat} />
           </mesh>
           <mesh position={[0, 0.04, 0]}>
             <boxGeometry args={[0.28, 0.06, 0.06]} />
-            <meshStandardMaterial {...gold} />
+            <meshStandardMaterial {...goldMat} />
           </mesh>
+          <pointLight intensity={1.1} distance={2.2} decay={2} color="#ffca28" />
         </group>
       ))}
 
-      {/* Exit Golden Pyramid */}
-      <mesh ref={door} position={[level.exit[0], 0.4, level.exit[1]]} rotation-y={Math.PI / 4}>
-        <coneGeometry args={[0.5, 0.8, 4]} />
-        <meshStandardMaterial color="#d4a017" metalness={0.9} roughness={0.3} emissive="#ffb000" emissiveIntensity={0.05} />
-      </mesh>
+      {/* Ancient Papyrus Guide Books */}
+      {level.spiritBooks.map(([x, y], i) => (
+        <group
+          key={`spirit-book-${level.chamberNumber}-${i}`}
+          position={[x, 0.4, y]}
+          ref={(group) => {
+            spiritBookRefs.current[i] = group;
+          }}
+        >
+          <mesh rotation-x={-0.12}>
+            <boxGeometry args={[0.36, 0.055, 0.25]} />
+            <meshStandardMaterial color="#7a2c12" roughness={0.72} />
+          </mesh>
+          <mesh position={[-0.085, 0.035, 0]} rotation-z={-0.08}>
+            <boxGeometry args={[0.15, 0.018, 0.22]} />
+            <meshStandardMaterial color="#f3d79b" roughness={0.9} />
+          </mesh>
+          <mesh position={[0.085, 0.035, 0]} rotation-z={0.08}>
+            <boxGeometry args={[0.15, 0.018, 0.22]} />
+            <meshStandardMaterial color="#e8c77f" roughness={0.9} />
+          </mesh>
+          <mesh position={[0, 0.025, 0]}>
+            <boxGeometry args={[0.025, 0.025, 0.23]} />
+            <meshStandardMaterial color="#d4a017" metalness={0.75} roughness={0.3} />
+          </mesh>
+          <pointLight intensity={1.5} distance={2.6} color="#ffd54f" />
+        </group>
+      ))}
 
-      {/* Player group holding coordinates */}
+      {/* Exit Golden Pyramid Shrine */}
+      <group position={[level.exit[0], 0, level.exit[1]]}>
+        <mesh ref={door} position={[0, 0.42, 0]} rotation-y={Math.PI / 4}>
+          <coneGeometry args={[0.48, 0.84, 4]} />
+          <meshStandardMaterial
+            color="#d4a017"
+            metalness={0.92}
+            roughness={0.26}
+            emissive="#ffb000"
+            emissiveIntensity={0.08}
+          />
+        </mesh>
+        <mesh ref={portalHalo} position={[0, 0.72, 0]} visible={false}>
+          <torusGeometry args={[0.38, 0.03, 8, 24]} />
+          <meshStandardMaterial color="#fff59d" emissive="#ffd600" emissiveIntensity={2.5} />
+        </mesh>
+        <pointLight intensity={2} distance={3.5} color="#ffb300" />
+      </group>
+
+      {/* Spirit Guide Golden Trail Wisps */}
+      {guidePath.slice(0, 8).map(([gx, gy], idx) => (
+        <mesh key={`guide-${gx}-${gy}-${idx}`} position={[gx, 0.22 + (idx % 2) * 0.04, gy]}>
+          <sphereGeometry args={[0.075, 10, 10]} />
+          <meshStandardMaterial
+            color="#fff59d"
+            emissive="#ffd600"
+            emissiveIntensity={2.6 - idx * 0.2}
+            transparent
+            opacity={Math.max(0.35, 0.92 - idx * 0.08)}
+          />
+        </mesh>
+      ))}
+
+      {/* Player anchor */}
       <group ref={player} />
     </>
   );
-}
-
-function asciiMap(level: Level, g: GameState) {
-  return level.grid.map((row, y) => row.map((cell, x) => {
-    if (x === g.x && y === g.y) return "P";
-    const ai = level.ankhs.findIndex(([ax, ay]) => ax === x && ay === y);
-    if (ai >= 0 && !g.collected.has(ai)) return "A";
-    if (x === level.scarabKey[0] && y === level.scarabKey[1] && !g.hasKey) return "K";
-    if (x === level.stoneGate[0] && y === level.stoneGate[1]) return "G";
-    if (x === level.exit[0] && y === level.exit[1]) return "X";
-    return cell ? "#" : ".";
-  }).join("")).join("\n");
-}
+});
 
 const gold = "#f2c14e";
 const panel: React.CSSProperties = {
-  background: "rgba(25,14,6,0.85)",
+  background: "rgba(25,14,6,0.88)",
   border: `1px solid ${gold}`,
   boxShadow: "0 4px 20px rgba(0,0,0,0.6)",
 };
@@ -531,11 +1297,23 @@ const btn: React.CSSProperties = {
 
 function isBadWord(str: string): boolean {
   const normalized = str.toLowerCase().replace(/[^a-z0-9]/g, "");
-  const slurs = ["ponnaya", "hutta", "pakaya", "kariyo", "pkay", "fucker", "bitch", "whore", "cunt", "nigger", "dick"];
+  const slurs = [
+    "ponnaya",
+    "hutta",
+    "pakaya",
+    "kariyo",
+    "pkay",
+    "fucker",
+    "bitch",
+    "whore",
+    "cunt",
+    "nigger",
+    "dick",
+  ];
   return slurs.some((bad) => normalized.includes(bad));
 }
 
-interface TournamentScore {
+export interface TournamentScore {
   id: string;
   player_name: string;
   chamber: number;
@@ -545,9 +1323,35 @@ interface TournamentScore {
   created_at: string;
 }
 
-function TournamentBoardView({ onClose }: { onClose: () => void }) {
+function TournamentBoardView({
+  onClose,
+  onNewPlayer,
+  playerName,
+}: {
+  onClose: () => void;
+  onNewPlayer: () => void;
+  playerName: string;
+}) {
+  const qc = useQueryClient();
+  const channelId = useId();
+
+  useEffect(() => {
+    const channel = supabase
+      .channel(`modal-leaderboard-live-${channelId}`)
+      .on("postgres_changes", { event: "*", schema: "public", table: "leaderboard" }, () => {
+        qc.invalidateQueries({ queryKey: ["tournament_leaderboard"] });
+      })
+      .subscribe();
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [qc, channelId]);
+
   const q = useQuery({
     queryKey: ["tournament_leaderboard"],
+    refetchInterval: 4000,
+    retry: 2,
+    placeholderData: (prev) => prev,
     queryFn: async () => {
       const { data, error } = await supabase
         .from("leaderboard")
@@ -555,59 +1359,118 @@ function TournamentBoardView({ onClose }: { onClose: () => void }) {
         .order("chamber", { ascending: false })
         .order("seconds", { ascending: true })
         .order("steps", { ascending: true })
-        .limit(200);
+        .limit(500);
       if (error) throw error;
 
-      // Deduplicate: Keep ONLY the single best run for each unique player
       const uniquePlayers = new Map<string, TournamentScore>();
-      for (const row of (data as TournamentScore[])) {
+      for (const row of data as TournamentScore[]) {
         if (!row.player_name || isBadWord(row.player_name)) continue;
         const key = row.player_name.trim().toLowerCase();
         const existing = uniquePlayers.get(key);
-        if (!existing) {
+        if (
+          !existing ||
+          row.chamber > existing.chamber ||
+          (row.chamber === existing.chamber && row.seconds < existing.seconds) ||
+          (row.chamber === existing.chamber &&
+            row.seconds === existing.seconds &&
+            row.steps < existing.steps)
+        ) {
           uniquePlayers.set(key, row);
-        } else {
-          if (
-            row.chamber > existing.chamber ||
-            (row.chamber === existing.chamber && row.seconds < existing.seconds) ||
-            (row.chamber === existing.chamber && row.seconds === existing.seconds && row.steps < existing.steps)
-          ) {
-            uniquePlayers.set(key, row);
-          }
         }
       }
 
-      // Sort unique players: Highest Chamber first, then fastest time, then fewest steps
-      return Array.from(uniquePlayers.values())
-        .sort((a, b) => {
-          if (b.chamber !== a.chamber) return b.chamber - a.chamber;
-          if (a.seconds !== b.seconds) return a.seconds - b.seconds;
-          return a.steps - b.steps;
-        })
-        .slice(0, 25);
+      return Array.from(uniquePlayers.values()).sort((a, b) => {
+        if (b.chamber !== a.chamber) return b.chamber - a.chamber;
+        if (a.seconds !== b.seconds) return a.seconds - b.seconds;
+        return a.steps - b.steps;
+      });
     },
   });
 
+  const currentPlayerIndex = q.data?.findIndex(
+    (score) =>
+      playerName.trim().toLocaleLowerCase() === score.player_name.trim().toLocaleLowerCase(),
+  );
+  const currentPlayerScore =
+    currentPlayerIndex !== undefined && currentPlayerIndex >= 3
+      ? q.data?.[currentPlayerIndex]
+      : undefined;
+  const visibleScores = q.data
+    ? [
+        ...q.data.slice(0, 3).map((score, rankIndex) => ({ score, rankIndex })),
+        ...(currentPlayerScore && currentPlayerIndex !== undefined
+          ? [{ score: currentPlayerScore, rankIndex: currentPlayerIndex }]
+          : []),
+      ]
+    : [];
+
   return (
-    <div style={{ position: "fixed", inset: 0, zIndex: 100, display: "grid", placeItems: "center", background: "rgba(10,5,2,0.92)", backdropFilter: "blur(8px)", padding: 16 }}>
-      <div style={{ ...panel, width: "min(740px, 96vw)", maxHeight: "90vh", display: "flex", flexDirection: "column", padding: "28px 24px", background: "rgba(28,16,7,0.97)" }}>
-        <div style={{ textAlign: "center", marginBottom: 20 }}>
+    <div
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 100,
+        display: "grid",
+        placeItems: "center",
+        background: "rgba(10,5,2,0.92)",
+        backdropFilter: "blur(8px)",
+        padding: 16,
+      }}
+    >
+      <div
+        style={{
+          ...panel,
+          width: "min(760px, 96vw)",
+          maxHeight: "90vh",
+          display: "flex",
+          flexDirection: "column",
+          padding: "28px 24px",
+          background: "rgba(28,16,7,0.97)",
+        }}
+      >
+        <div style={{ textAlign: "center", marginBottom: 16 }}>
           <div style={{ fontSize: 32, color: gold }}>𓂀 𓆣 𓋹</div>
-          <h2 style={{ color: gold, letterSpacing: 4, margin: "6px 0", fontSize: 26 }}>HALL OF PHARAOHS</h2>
-          <p style={{ margin: 0, fontSize: 13, opacity: 0.8, letterSpacing: 1 }}>GRAND TOURNAMENT RANKINGS · TOP EXPLORERS ONLY</p>
+          <h2 style={{ color: gold, letterSpacing: 4, margin: "6px 0", fontSize: 26 }}>
+            HALL OF PHARAOHS
+          </h2>
+          <p style={{ margin: 0, fontSize: 13, opacity: 0.85, letterSpacing: 1 }}>
+            <span style={{ color: "#4caf50", fontWeight: "bold" }}>● LIVE</span> AUTO-UPDATING
+            TOURNAMENT RANKINGS
+          </p>
         </div>
 
-        <div style={{ flex: 1, overflowY: "auto", margin: "10px 0", borderTop: "1px solid rgba(242,193,78,0.3)" }}>
-          {q.isLoading ? (
-            <p style={{ textAlign: "center", padding: 30, color: gold }}>Unrolling ancient papyrus scrolls…</p>
-          ) : q.isError ? (
-            <p style={{ textAlign: "center", padding: 30, color: "#ff8a80" }}>Could not connect to temple records.</p>
+        <div
+          style={{
+            flex: 1,
+            overflowY: "auto",
+            margin: "10px 0",
+            borderTop: "1px solid rgba(242,193,78,0.3)",
+          }}
+        >
+          {q.isLoading && !q.data ? (
+            <p style={{ textAlign: "center", padding: 30, color: gold }}>
+              Unrolling ancient papyrus scrolls…
+            </p>
+          ) : q.isError && !q.data ? (
+            <p style={{ textAlign: "center", padding: 30, color: "#ff8a80" }}>
+              Could not connect to temple records.
+            </p>
           ) : !q.data?.length ? (
-            <p style={{ textAlign: "center", padding: 30, opacity: 0.7 }}>No expedition has been recorded yet. Be the first to claim glory!</p>
+            <p style={{ textAlign: "center", padding: 30, opacity: 0.7 }}>
+              No expedition has been recorded yet. Be the first to claim glory!
+            </p>
           ) : (
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 15 }}>
               <thead>
-                <tr style={{ borderBottom: "2px solid rgba(242,193,78,0.4)", color: gold, textAlign: "left", fontSize: 13, letterSpacing: 1 }}>
+                <tr
+                  style={{
+                    borderBottom: "2px solid rgba(242,193,78,0.4)",
+                    color: gold,
+                    textAlign: "left",
+                    fontSize: 13,
+                    letterSpacing: 1,
+                  }}
+                >
                   <th style={{ padding: "10px 6px" }}>RANK</th>
                   <th style={{ padding: "10px 6px" }}>EXPLORER</th>
                   <th style={{ padding: "10px 6px", textAlign: "center" }}>CONQUERED</th>
@@ -616,19 +1479,73 @@ function TournamentBoardView({ onClose }: { onClose: () => void }) {
                 </tr>
               </thead>
               <tbody>
-                {q.data.map((s, i) => {
-                  const badge = i === 0 ? "🥇" : i === 1 ? "🥈" : i === 2 ? "🥉" : `${i + 1}`;
+                {visibleScores.map(({ score: s, rankIndex }) => {
+                  const badge =
+                    rankIndex === 0
+                      ? "🥇"
+                      : rankIndex === 1
+                        ? "🥈"
+                        : rankIndex === 2
+                          ? "🥉"
+                          : `${rankIndex + 1}`;
+                  const isCurrentPlayer =
+                    playerName.trim().toLocaleLowerCase() ===
+                    s.player_name.trim().toLocaleLowerCase();
                   return (
-                    <tr key={s.id} style={{ borderBottom: "1px solid rgba(242,193,78,0.15)", background: i < 3 ? "rgba(242,193,78,0.06)" : "transparent" }}>
-                      <td style={{ padding: "10px 6px", fontWeight: "bold", color: gold }}>{badge}</td>
-                      <td style={{ padding: "10px 6px", fontWeight: i < 3 ? "bold" : "normal" }}>{s.player_name}</td>
+                    <tr
+                      key={s.id}
+                      style={{
+                        borderBottom: "1px solid rgba(242,193,78,0.15)",
+                        background: isCurrentPlayer
+                          ? "rgba(0,229,255,0.18)"
+                          : rankIndex < 3
+                            ? "rgba(242,193,78,0.06)"
+                            : "transparent",
+                        boxShadow: isCurrentPlayer ? "inset 3px 0 #00e5ff" : undefined,
+                      }}
+                    >
+                      <td
+                        style={{
+                          padding: "10px 6px",
+                          fontWeight: "bold",
+                          color: isCurrentPlayer ? "#00e5ff" : gold,
+                        }}
+                      >
+                        {badge}
+                      </td>
+                      <td
+                        style={{
+                          padding: "10px 6px",
+                          fontWeight: rankIndex < 3 || isCurrentPlayer ? "bold" : "normal",
+                          color: isCurrentPlayer ? "#b2faff" : undefined,
+                        }}
+                      >
+                        {s.player_name}
+                        {isCurrentPlayer && (
+                          <span
+                            style={{
+                              marginLeft: 8,
+                              padding: "2px 7px",
+                              border: "1px solid #00e5ff",
+                              borderRadius: 999,
+                              color: "#00e5ff",
+                              fontSize: 10,
+                              letterSpacing: 1,
+                            }}
+                          >
+                            YOU
+                          </span>
+                        )}
+                      </td>
                       <td style={{ padding: "10px 6px", textAlign: "center", color: gold }}>
                         Chamber {s.chamber} Cleared
                       </td>
                       <td style={{ padding: "10px 6px", textAlign: "right" }}>
                         {Math.floor(s.seconds / 60)}:{String(s.seconds % 60).padStart(2, "0")}
                       </td>
-                      <td style={{ padding: "10px 6px", textAlign: "right", opacity: 0.8 }}>{s.steps}</td>
+                      <td style={{ padding: "10px 6px", textAlign: "right", opacity: 0.8 }}>
+                        {s.steps}
+                      </td>
                     </tr>
                   );
                 })}
@@ -637,8 +1554,53 @@ function TournamentBoardView({ onClose }: { onClose: () => void }) {
           )}
         </div>
 
-        <div style={{ textAlign: "center", marginTop: 16 }}>
-          <button style={{ ...btn, padding: "10px 32px", fontSize: 16 }} onClick={onClose}>RETURN TO EXPEDITION</button>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "center",
+            gap: 12,
+            flexWrap: "wrap",
+            marginTop: 14,
+          }}
+        >
+          <a
+            href="/leaderboard"
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{
+              ...btn,
+              padding: "10px 20px",
+              fontSize: 14,
+              textDecoration: "none",
+              background: "rgba(242,193,78,0.16)",
+            }}
+          >
+            📺 OPEN FULL-SCREEN LIVE DASHBOARD ↗
+          </a>
+          <button
+            style={{
+              ...btn,
+              padding: "10px 28px",
+              fontSize: 15,
+              background: gold,
+              color: "#2a1606",
+            }}
+            onClick={onClose}
+          >
+            RETURN TO EXPEDITION
+          </button>
+          <button
+            style={{
+              ...btn,
+              padding: "10px 24px",
+              fontSize: 14,
+              borderColor: "#80cbc4",
+              color: "#80cbc4",
+            }}
+            onClick={onNewPlayer}
+          >
+            NEW PLAYER
+          </button>
         </div>
       </div>
     </div>
@@ -646,53 +1608,175 @@ function TournamentBoardView({ onClose }: { onClose: () => void }) {
 }
 
 const KEYS: Record<string, Dir> = {
-  ArrowUp: [0, -1], KeyW: [0, -1],
-  ArrowDown: [0, 1], KeyS: [0, 1],
-  ArrowLeft: [-1, 0], KeyA: [-1, 0],
-  ArrowRight: [1, 0], KeyD: [1, 0],
+  ArrowUp: [0, -1],
+  KeyW: [0, -1],
+  ArrowDown: [0, 1],
+  KeyS: [0, 1],
+  ArrowLeft: [-1, 0],
+  KeyA: [-1, 0],
+  ArrowRight: [1, 0],
+  KeyD: [1, 0],
 };
+
+function makeInitialEnemies(level: Level): EnemyRuntime[] {
+  return level.enemies.map(([x, y]) => ({
+    x,
+    y,
+    stunnedUntil: 0,
+    hitCooldownUntil: 0,
+  }));
+}
+
+function playPickupSounds(...effects: (() => void)[]) {
+  for (const play of effects) {
+    try {
+      play();
+    } catch {
+      // Audio failures must not interrupt item pickup or game-state updates.
+    }
+  }
+}
+
+function createDistinctMazeSeed(chamberIndex: number, avoidSeed?: number): number {
+  const storageKey = `tomb-maze-last-layout-${chamberIndex}`;
+  let previousLayout = "";
+  try {
+    previousLayout = localStorage.getItem(storageKey) ?? "";
+  } catch {
+    // Continue with a random seed if browser storage is unavailable.
+  }
+
+  const randomSeed = () => {
+    const value = new Uint32Array(1);
+    if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+      crypto.getRandomValues(value);
+      return value[0]!;
+    }
+    return Math.floor(Math.random() * 0xffffffff);
+  };
+
+  let candidate = randomSeed();
+  for (let attempt = 0; attempt < 64; attempt++) {
+    if (candidate === avoidSeed) candidate = (candidate + 0x9e3779b9) >>> 0;
+    const nextLevel = makeLevel(chamberIndex, candidate + chamberIndex * 101);
+    const signature = nextLevel.grid.map((row) => row.join("")).join("");
+    if (signature !== previousLayout) {
+      try {
+        localStorage.setItem(storageKey, signature);
+      } catch {
+        // Keep the generated seed even if browser storage is unavailable.
+      }
+      return candidate;
+    }
+    candidate = (candidate + 0x9e3779b9) >>> 0;
+  }
+
+  return candidate;
+}
 
 export function MazeGame() {
   const adminSettings = useMemo(() => getGameSettings(), []);
-  const [name, setName] = useState(() => (typeof window !== "undefined" ? localStorage.getItem("pharaoh_name") || "" : ""));
+  const [name, setName] = useState(() =>
+    typeof window !== "undefined" ? localStorage.getItem("pharaoh_name") || "" : "",
+  );
+  const [nameError, setNameError] = useState("");
+  const [checkingName, setCheckingName] = useState(false);
+  const retryRunRef = useRef(false);
   const [hasEnteredName, setHasEnteredName] = useState(false);
 
   const [n, setN] = useState(() => adminSettings.startChamber ?? 0);
-  const [seed, setSeed] = useState(13);
+  const [seed, setSeed] = useState(() => createDistinctMazeSeed(adminSettings.startChamber ?? 0));
   const level = useMemo(() => makeLevel(n, seed + n * 101), [n, seed]);
 
-  // Hearts & Lives
-  const [hearts, setHearts] = useState(() => (adminSettings.godMode ? 99 : adminSettings.initialHearts));
+  const initialHeartCount = adminSettings.godMode ? 99 : adminSettings.initialHearts || 3;
+  const [hearts, setHearts] = useState(initialHeartCount);
+  const heartsRef = useRef(initialHeartCount);
+
   const [chamberTimeLeft, setChamberTimeLeft] = useState(() =>
     Math.round(level.estimatedSeconds * (adminSettings.chamberTimeFactor || 1.0)),
   );
   const [totalSeconds, setTotalSeconds] = useState(0);
+  const totalSecondsRef = useRef(totalSeconds);
+  totalSecondsRef.current = totalSeconds;
   const [totalSteps, setTotalSteps] = useState(0);
 
-  // Torch Oil decay (100 down to 0)
   const [torchOil, setTorchOil] = useState(100);
+  const torchOilRef = useRef(100);
+  useEffect(() => {
+    torchOilRef.current = torchOil;
+  }, [torchOil]);
 
-  // DEFENSE SYSTEMS:
   const [hasShield, setHasShield] = useState(false);
-  const [flashCooldown, setFlashCooldown] = useState(0); // in seconds
-  const [isFlashing, setIsFlashing] = useState(false);
-  const [enemyStunnedUntil, setEnemyStunnedUntil] = useState(0);
-  const [nearShadow, setNearShadow] = useState(false);
+  const [flashCooldown, setFlashCooldown] = useState(0);
+  const flashCooldownRef = useRef(0);
+  useEffect(() => {
+    flashCooldownRef.current = flashCooldown;
+  }, [flashCooldown]);
 
-  // Level Progression & Objectives
+  const isFlashingRef = useRef(false);
+  const [nearShadow, setNearShadow] = useState(false);
+  const wasGhostNearRef = useRef(false);
+
   const [gotAnkhs, setGotAnkhs] = useState(0);
   const [hasKey, setHasKey] = useState(false);
   const [wonChamber, setWonChamber] = useState(false);
   const [gameOver, setGameOver] = useState(false);
+  const [gameOverCountdown, setGameOverCountdown] = useState<number | null>(null);
+  const [abandoned, setAbandoned] = useState(false);
   const [started, setStarted] = useState(false);
+  const [compassIdx, setCompassIdx] = useState(2);
+  const [muted, setMuted] = useState(() => sound.isMuted());
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [allowTryAgain, setAllowTryAgain] = useState(false);
+  const gameRootRef = useRef<HTMLDivElement>(null);
+  const [guidePath, setGuidePath] = useState<[number, number][]>([]);
 
-  // Banner notification & damage flash
   const [banner, setBanner] = useState<string | null>(null);
   const [damageFlash, setDamageFlash] = useState(false);
   const [shieldFlash, setShieldFlash] = useState(false);
   const [showTournament, setShowTournament] = useState(false);
 
-  const input = useRef<Input>({ move: null, turns: 0, jump: false, flash: false });
+  const isPlayingRef = useRef(false);
+  useEffect(() => {
+    isPlayingRef.current = started && !wonChamber && !gameOver && !showTournament;
+  }, [started, wonChamber, gameOver, showTournament]);
+
+  useEffect(() => {
+    if (!started || wonChamber || gameOver || showTournament) {
+      sound.stopHeartbeat();
+      return;
+    }
+    sound.startHeartbeat();
+    return () => sound.stopHeartbeat();
+  }, [started, wonChamber, gameOver, showTournament]);
+
+  useEffect(() => {
+    if (!gameOver || allowTryAgain || showTournament) {
+      setGameOverCountdown(null);
+      return;
+    }
+
+    setGameOverCountdown(8);
+    const countdown = setInterval(() => {
+      setGameOverCountdown((remaining) => (remaining === null ? null : Math.max(0, remaining - 1)));
+    }, 1000);
+    const openLeaderboard = setTimeout(() => setShowTournament(true), 8000);
+    return () => {
+      clearInterval(countdown);
+      clearTimeout(openLeaderboard);
+    };
+  }, [gameOver, allowTryAgain, showTournament]);
+
+  const playerInvulnUntilRef = useRef(0);
+  const cameraShakeUntilRef = useRef(0);
+
+  const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const damageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const shieldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const guideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const input = useRef<Input>({ move: null, turns: 0, jump: false });
   const game = useRef<GameState>({
     x: level.start[0],
     y: level.start[1],
@@ -701,257 +1785,505 @@ export function MazeGame() {
     hasKey: false,
     hasShield: false,
     collectedOil: new Set(),
-    enemyX: level.enemyStart[0],
-    enemyY: level.enemyStart[1],
+    collectedSpiritBooks: new Set(),
+    enemies: makeInitialEnemies(level),
   });
 
   const moves = useRef(0);
+  const liveSessionId = useRef("");
   const canvasEl = useRef<HTMLCanvasElement | null>(null);
   const [hint, setHint] = useState<{ loading: boolean; text?: string } | null>(null);
+  const [guideUses, setGuideUses] = useState(0);
+  const guideUsesRef = useRef(0);
   const qc = useQueryClient();
 
-  const flashDamage = () => {
+  useEffect(() => {
+    type AdminPresence = { role?: string; allowTryAgain?: unknown };
+    const channel: RealtimeChannel = supabase.channel("game-admin-controls", {
+      config: {
+        private: false,
+        presence: { key: `game-${crypto.randomUUID()}` },
+        broadcast: { self: false },
+      },
+    });
+    const syncFromPresence = () => {
+      const admin = Object.values(channel.presenceState<AdminPresence>())
+        .flat()
+        .find((entry) => entry.role === "admin-controls");
+      if (typeof admin?.allowTryAgain === "boolean") {
+        setAllowTryAgain(admin.allowTryAgain);
+      }
+    };
+
+    channel
+      .on("presence", { event: "sync" }, syncFromPresence)
+      .on("broadcast", { event: "game-settings" }, ({ payload }) => {
+        const next = (payload as { allowTryAgain?: unknown })?.allowTryAgain;
+        if (typeof next === "boolean") setAllowTryAgain(next);
+      })
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") syncFromPresence();
+      });
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+      if (damageTimerRef.current) clearTimeout(damageTimerRef.current);
+      if (shieldTimerRef.current) clearTimeout(shieldTimerRef.current);
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+      if (guideTimerRef.current) clearTimeout(guideTimerRef.current);
+      sound.stopAmbience();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => document.removeEventListener("fullscreenchange", onFsChange);
+  }, []);
+
+  useEffect(() => {
+    if (!started) return;
+    if (!liveSessionId.current) liveSessionId.current = crypto.randomUUID();
+
+    const channel: RealtimeChannel = supabase.channel("live-game-spectators", {
+      config: { private: false, broadcast: { self: false } },
+    });
+    let timer: ReturnType<typeof setInterval> | undefined;
+    channel.subscribe((status) => {
+      if (status !== "SUBSCRIBED") return;
+      if (timer) clearInterval(timer);
+      timer = setInterval(() => {
+        if (!isPlayingRef.current) return;
+        const current = game.current;
+        const state: LivePlayerState = {
+          sessionId: liveSessionId.current,
+          name: name.trim(),
+          chamberIndex: n,
+          seed,
+          x: current.x,
+          y: current.y,
+          facing: current.facing,
+          hearts: heartsRef.current,
+          torchOil: torchOilRef.current,
+          stepCount: moves.current,
+          hasKey: current.hasKey,
+          gateOpen: current.hasKey && current.collected.size === level.ankhs.length,
+          hasShield: current.hasShield,
+          collectedAnkhs: [...current.collected],
+          collectedOil: [...current.collectedOil],
+          enemies: current.enemies.map((enemy) => [enemy.x, enemy.y] as [number, number]),
+          sentAt: Date.now(),
+        };
+        void channel
+          .send({ type: "broadcast", event: "player-state", payload: state })
+          .catch(() => {});
+      }, 250);
+    });
+
+    return () => {
+      if (timer) clearInterval(timer);
+      void supabase.removeChannel(channel);
+    };
+  }, [started, n, name, seed]);
+
+  const toggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await gameRootRef.current?.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Ignore if fullscreen blocked
+    }
+  };
+
+  const toggleMute = () => {
+    const next = !muted;
+    sound.setMuted(next);
+    setMuted(next);
+    if (!next && started) sound.startAmbience();
+  };
+
+  const flashDamage = useCallback(() => {
     setDamageFlash(true);
-    setTimeout(() => setDamageFlash(false), 450);
-  };
+    cameraShakeUntilRef.current = Date.now() + 450;
+    if (damageTimerRef.current) clearTimeout(damageTimerRef.current);
+    damageTimerRef.current = setTimeout(() => setDamageFlash(false), 450);
+  }, []);
 
-  const flashShieldBlock = () => {
+  const flashShieldBlock = useCallback(() => {
     setShieldFlash(true);
-    setTimeout(() => setShieldFlash(false), 550);
-  };
+    cameraShakeUntilRef.current = Date.now() + 300;
+    if (shieldTimerRef.current) clearTimeout(shieldTimerRef.current);
+    shieldTimerRef.current = setTimeout(() => setShieldFlash(false), 550);
+  }, []);
 
-  const showBannerMessage = (msg: string) => {
+  const showBannerMessage = useCallback((msg: string) => {
     setBanner(msg);
-    setTimeout(() => setBanner(null), 3000);
-  };
+    if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+    bannerTimerRef.current = setTimeout(() => setBanner(null), 3000);
+  }, []);
 
-  const triggerJump = () => {
+  const triggerJump = useCallback(() => {
+    if (!isPlayingRef.current) return;
     input.current.jump = true;
-  };
+  }, []);
 
-  const triggerTorchFlash = () => {
-    if (flashCooldown > 0) return;
-    if (torchOil < 5) {
+  const triggerTorchFlash = useCallback(() => {
+    if (!isPlayingRef.current) return;
+    if (flashCooldownRef.current > 0) return;
+    if (torchOilRef.current < 5) {
       showBannerMessage("🔥 Not enough torch oil to flare!");
       return;
     }
-    // Spend 5% oil and flash
-    setTorchOil((o) => Math.max(0, o - 5));
+
+    setTorchOil((o) => {
+      const next = Math.max(0, o - 5);
+      torchOilRef.current = next;
+      return next;
+    });
     setFlashCooldown(7);
-    setIsFlashing(true);
+    flashCooldownRef.current = 7;
+    isFlashingRef.current = true;
     sound.torchFlash();
 
-    setTimeout(() => setIsFlashing(false), 700);
+    if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = setTimeout(() => {
+      isFlashingRef.current = false;
+    }, 700);
 
-    // Stun and repel Anubis Shadow if within 5 tiles
-    const dist = Math.hypot(game.current.x - game.current.enemyX, game.current.y - game.current.enemyY);
-    if (dist <= 5.5) {
-      // Repel enemy 3 steps away from player
-      const dx = game.current.enemyX - game.current.x;
-      const dy = game.current.enemyY - game.current.y;
-      const pushX = Math.round(game.current.enemyX + Math.sign(dx) * 2);
-      const pushY = Math.round(game.current.enemyY + Math.sign(dy) * 2);
-
-      if (canMove(level, pushX, pushY, game.current.hasKey)) {
-        game.current.enemyX = pushX;
-        game.current.enemyY = pushY;
+    const nowMs = Date.now();
+    let blindedCount = 0;
+    game.current.enemies.forEach((enemy) => {
+      const dist = Math.hypot(game.current.x - enemy.x, game.current.y - enemy.y);
+      if (dist <= 6) {
+        const [rx, ry] = repelEnemyPosition(
+          level,
+          [enemy.x, enemy.y],
+          [game.current.x, game.current.y],
+          game.current.hasKey && game.current.collected.size === level.ankhs.length,
+          4,
+        );
+        enemy.prevX = enemy.x;
+        enemy.prevY = enemy.y;
+        enemy.x = rx;
+        enemy.y = ry;
+        enemy.stunnedUntil = nowMs + 4500;
+        blindedCount++;
       }
-      setEnemyStunnedUntil(Date.now() / 1000 + 4.5);
-      showBannerMessage("🔦 Torch Flare blinded the Anubis Shadow! It fled into the darkness.");
+    });
+
+    if (blindedCount > 0) {
+      showBannerMessage(
+        `🔦 Torch Flare blinded ${blindedCount > 1 ? `${blindedCount} Anubis Shadows` : "the Anubis Shadow"}!`,
+      );
     } else {
       showBannerMessage("🔦 Blinding Torch Flare ignited the chamber!");
     }
-  };
+  }, [level, showBannerMessage]);
+
+  const triggerJumpRef = useRef(triggerJump);
+  const triggerTorchFlashRef = useRef(triggerTorchFlash);
+  useEffect(() => {
+    triggerJumpRef.current = triggerJump;
+    triggerTorchFlashRef.current = triggerTorchFlash;
+  }, [triggerJump, triggerTorchFlash]);
 
   const pressDir = (d: Dir) => {
-    if (d[0] !== 0) input.current.turns += d[0];
-    else input.current.move = d;
+    if (!isPlayingRef.current) return;
+    if (d[0] !== 0) {
+      input.current.turns += d[0];
+      setCompassIdx((((game.current.facing + input.current.turns) % 4) + 4) % 4);
+    } else {
+      input.current.move = d;
+    }
   };
   const releaseDir = () => {
     input.current.move = null;
   };
 
-  // Keyboard controls (Space to Jump, F to Flash Torch)
+  // Stable single-registration keyboard listener (prevents key-drop freezes on oil tick)
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (!isPlayingRef.current) return;
       if (e.code === "Space") {
         e.preventDefault();
-        triggerJump();
+        triggerJumpRef.current();
         return;
       }
       if (e.code === "KeyF") {
         e.preventDefault();
-        triggerTorchFlash();
+        triggerTorchFlashRef.current();
         return;
       }
       const d = KEYS[e.code];
       if (d) {
         e.preventDefault();
-        if (!(e.repeat && d[0] !== 0)) pressDir(d);
+        if (!(e.repeat && d[0] !== 0)) {
+          if (d[0] !== 0) {
+            input.current.turns += d[0];
+          } else {
+            input.current.move = d;
+          }
+        }
       }
     };
     const up = (e: KeyboardEvent) => {
-      if (KEYS[e.code]) releaseDir();
+      if (KEYS[e.code]) {
+        input.current.move = null;
+      }
+    };
+    const resetInput = () => {
+      input.current.move = null;
+      input.current.turns = 0;
     };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
+    window.addEventListener("blur", resetInput);
     return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", resetInput);
     };
-  }, [flashCooldown, torchOil, level]);
+  }, []);
 
-  // Tick timer, torch decay, flash cooldown, heartbeat warning, and enemy AI step
+  // 1-second Game Clock (Timer, Torch Oil, Flash Cooldown, Heart Timer) — independent from enemy speed!
   useEffect(() => {
-    if (!started || wonChamber || gameOver) return;
+    if (!started || wonChamber || gameOver || showTournament) return;
 
-    const timer = setInterval(() => {
+    const clockTimer = setInterval(() => {
       setTotalSeconds((t) => t + 1);
       setTotalSteps(moves.current);
-
-      // Flash cooldown
+      setCompassIdx(((game.current.facing % 4) + 4) % 4);
       setFlashCooldown((cd) => Math.max(0, cd - 1));
 
-      // Torch oil decay
       if (!adminSettings.infiniteTorch) {
         setTorchOil((oil) => Math.max(0, oil - (adminSettings.torchDecayRate || 1.2)));
       }
 
-      // Estimated Chamber Time Countdown
       if ((adminSettings.chamberTimeFactor || 1.0) < 500) {
         setChamberTimeLeft((left) => {
           if (left <= 1) {
             sound.heartLost();
             flashDamage();
             showBannerMessage("⏳ Time expired! Anubis claims a heart!");
-            setHearts((h) => {
-              if (adminSettings.godMode) return 99;
-              if (h <= 1) {
+            if (!adminSettings.godMode) {
+              const nextHearts = Math.max(0, heartsRef.current - 1);
+              heartsRef.current = nextHearts;
+              setHearts(nextHearts);
+              if (nextHearts <= 0) {
                 setGameOver(true);
                 sound.gameOver();
-                return 0;
               }
-              return h - 1;
-            });
+            }
             return Math.round(level.estimatedSeconds * (adminSettings.chamberTimeFactor || 1.0));
           }
           return left - 1;
         });
       }
+    }, 1000);
 
-      // Anubis Shadow proximity check & heartbeat sound
-      if (!adminSettings.enemyDisabled) {
-        const dist = Math.hypot(game.current.x - game.current.enemyX, game.current.y - game.current.enemyY);
-        if (dist <= 4.5) {
-          setNearShadow(true);
-          sound.heartbeat();
-        } else {
-          setNearShadow(false);
+    return () => clearInterval(clockTimer);
+  }, [
+    started,
+    wonChamber,
+    gameOver,
+    showTournament,
+    level,
+    adminSettings,
+    flashDamage,
+    showBannerMessage,
+  ]);
+
+  // Separate Anubis Shadow AI Step Interval (does NOT reset when stunned!)
+  useEffect(() => {
+    if (!started || wonChamber || gameOver || showTournament || adminSettings.enemyDisabled) return;
+
+    const enemyTimer = setInterval(
+      () => {
+        const nowMs = Date.now();
+        let minDist = Infinity;
+        let closestEnemy: EnemyRuntime | null = null;
+
+        for (const enemy of game.current.enemies) {
+          const dist = Math.hypot(game.current.x - enemy.x, game.current.y - enemy.y);
+          if (dist < minDist) {
+            minDist = dist;
+            closestEnemy = enemy;
+          }
+
+          if (nowMs > enemy.stunnedUntil) {
+            const prev: [number, number] | undefined =
+              enemy.prevX !== undefined && enemy.prevY !== undefined
+                ? [enemy.prevX, enemy.prevY]
+                : undefined;
+            const [nx, ny] = stepEnemy(
+              level,
+              [enemy.x, enemy.y],
+              [game.current.x, game.current.y],
+              game.current.hasKey && game.current.collected.size === level.ankhs.length,
+              prev,
+            );
+            enemy.prevX = enemy.x;
+            enemy.prevY = enemy.y;
+            enemy.x = nx;
+            enemy.y = ny;
+          }
         }
 
-        // Enemy AI step if not stunned
-        if (Date.now() / 1000 > enemyStunnedUntil) {
-          const nextEnemyPos = stepEnemy(
-            level,
-            [game.current.enemyX, game.current.enemyY],
-            [game.current.x, game.current.y],
-            game.current.hasKey,
-          );
-          game.current.enemyX = nextEnemyPos[0];
-          game.current.enemyY = nextEnemyPos[1];
+        const closeness = Number.isFinite(minDist)
+          ? Math.max(0, Math.min(1, (8 - minDist) / 6.5))
+          : 0;
+        sound.setHeartbeatIntensity(0.16 + closeness * 0.84);
+
+        const ghostIsNear = minDist <= 4.5;
+        setNearShadow(ghostIsNear);
+        if (ghostIsNear && !wasGhostNearRef.current && closestEnemy) {
+          const facingIndex = ((game.current.facing % 4) + 4) % 4;
+          const right = FACING[(facingIndex + 1) % 4]!;
+          const dx = closestEnemy.x - game.current.x;
+          const dy = closestEnemy.y - game.current.y;
+          const pan = (dx * right[0] + dy * right[1]) / Math.max(1, minDist);
+          sound.ghostWhisper(pan);
         }
-      }
-    }, Math.max(400, Math.round((adminSettings.enemySpeedSeconds || 1.0) * 1000)));
+        wasGhostNearRef.current = ghostIsNear;
+      },
+      Math.max(350, Math.round((adminSettings.enemySpeedSeconds || 1.0) * 1000)),
+    );
 
-    return () => clearInterval(timer);
-  }, [started, wonChamber, gameOver, level, enemyStunnedUntil, adminSettings]);
+    return () => clearInterval(enemyTimer);
+  }, [started, wonChamber, gameOver, showTournament, level, adminSettings]);
 
-  // Submit high score to Supabase tournament leaderboard
-  const submitScore = useMutation({
+  const submitScore = useMutation<
+    { improved: boolean },
+    Error,
+    { chamberCount: number; timeSeconds: number; stepCount: number; retryExisting: boolean }
+  >({
     mutationFn: async ({
       chamberCount,
       timeSeconds,
       stepCount,
+      retryExisting,
     }: {
       chamberCount: number;
       timeSeconds: number;
       stepCount: number;
+      retryExisting: boolean;
     }) => {
       const finalName = name.trim().slice(0, 24) || "Unknown Explorer";
-      const { error } = await supabase.from("leaderboard").insert({
-        player_name: finalName,
-        chamber: chamberCount,
-        seconds: Math.max(1, timeSeconds),
-        steps: Math.max(1, stepCount),
-        mode: "fp",
+      const result = await submitPlayerScore({
+        data: {
+          playerName: finalName,
+          chamber: chamberCount,
+          seconds: Math.max(1, timeSeconds),
+          steps: Math.max(1, stepCount),
+          retryExisting,
+        },
       });
-      if (error) throw error;
+      if (!result.ok) throw new Error("The expedition score could not be saved.");
+      return { improved: result.improved };
     },
     onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["tournament_leaderboard"] });
+      qc.invalidateQueries({ queryKey: ["live_leaderboard_all"] });
+    },
+    onError: () => {
       qc.invalidateQueries({ queryKey: ["tournament_leaderboard"] });
     },
   });
 
-  // Repel enemy when player is hit so it never overlaps or freezes the 3D scene!
-  const repelEnemy = () => {
-    setEnemyStunnedUntil(Date.now() / 1000 + 3.5);
-    const dx = game.current.enemyX - game.current.x;
-    const dy = game.current.enemyY - game.current.y;
-    const pushX = Math.round(game.current.enemyX + (dx === 0 ? 1 : Math.sign(dx)) * 3);
-    const pushY = Math.round(game.current.enemyY + (dy === 0 ? 1 : Math.sign(dy)) * 3);
-    if (canMove(level, pushX, pushY, game.current.hasKey)) {
-      game.current.enemyX = pushX;
-      game.current.enemyY = pushY;
-    } else {
-      const farFloor = level.grid
-        .flatMap((row, y) => row.map((cell, x) => (cell === 0 ? ([x, y] as [number, number]) : null)))
-        .filter(Boolean) as [number, number][];
-      const valid = farFloor.filter(([fx, fy]) => Math.abs(fx - game.current.x) + Math.abs(fy - game.current.y) >= 4);
-      if (valid.length > 0) {
-        const picked = valid[Math.floor(Math.random() * valid.length)]!;
-        game.current.enemyX = picked[0];
-        game.current.enemyY = picked[1];
+  const repelSingleEnemy = useCallback(
+    (enemyIndex: number) => {
+      const enemy = game.current.enemies[enemyIndex];
+      if (!enemy) return;
+      const nowMs = Date.now();
+      enemy.stunnedUntil = nowMs + 3500;
+      enemy.hitCooldownUntil = nowMs + 3500;
+      const [rx, ry] = repelEnemyPosition(
+        level,
+        [enemy.x, enemy.y],
+        [game.current.x, game.current.y],
+        game.current.hasKey && game.current.collected.size === level.ankhs.length,
+        5,
+      );
+      enemy.prevX = enemy.x;
+      enemy.prevY = enemy.y;
+      enemy.x = rx;
+      enemy.y = ry;
+    },
+    [level],
+  );
+
+  const handleDamage = useCallback(
+    (source: "trap" | "falling" | "enemy", enemyIndex = 0) => {
+      if (!isPlayingRef.current || adminSettings.godMode) return;
+      const nowMs = Date.now();
+
+      if (source === "enemy") {
+        // Invulnerability grace period prevents freeze/chain-hits
+        if (nowMs < playerInvulnUntilRef.current) {
+          repelSingleEnemy(enemyIndex);
+          return;
+        }
+        playerInvulnUntilRef.current = nowMs + 2500;
+        repelSingleEnemy(enemyIndex);
       }
-    }
-  };
 
-  // Handle damage from traps or enemies with Shield defense check
-  const handleDamage = (source: "trap" | "enemy") => {
-    if (adminSettings.godMode) return;
-    if (hasShield) {
-      // DEFENSE: Sacred Shield absorbs the hit!
-      setHasShield(false);
-      game.current.hasShield = false;
-      sound.shieldBreak();
-      flashShieldBlock();
-      showBannerMessage("🛡️ Ra's Sun Shield shattered! Blocked the lethal attack!");
-      if (source === "enemy") repelEnemy();
-      return;
-    }
+      if (game.current.hasShield) {
+        game.current.hasShield = false;
+        setHasShield(false);
+        sound.shieldBreak();
+        flashShieldBlock();
+        showBannerMessage("🛡️ Ra's Sun Shield shattered! Blocked the lethal attack!");
+        return;
+      }
 
-    // Repel enemy so it doesn't freeze the canvas
-    if (source === "enemy") {
-      repelEnemy();
-    }
+      const dmg = source === "enemy" ? 1 : (adminSettings.trapDamage ?? 1);
+      if (dmg <= 0) return;
 
-    const dmg = source === "trap" ? (adminSettings.trapDamage ?? 1) : 1;
-    if (dmg <= 0) return;
+      if (source !== "enemy") {
+        sound.trapHit();
+      } else {
+        sound.ghostStrike();
+      }
+      sound.heartLost();
+      flashDamage();
+      showBannerMessage(
+        source === "falling"
+          ? "🪨 A falling ceiling stone hit you! Lost 1 heart!"
+          : source === "trap"
+            ? "⚡ Stepped on floor spikes! Lost 1 heart!"
+            : "💀 Anubis Shadow struck you! Lost 1 heart!",
+      );
 
-    sound.heartLost();
-    flashDamage();
-    showBannerMessage(source === "trap" ? "⚡ Stepped on floor spikes! Lost 1 heart!" : "💀 Anubis Shadow struck you! Lost 1 heart!");
-    setHearts((h) => {
-      if (h <= dmg) {
+      const nextHearts = Math.max(0, heartsRef.current - dmg);
+      heartsRef.current = nextHearts;
+      setHearts(nextHearts);
+      if (nextHearts <= 0) {
+        input.current.move = null;
+        input.current.turns = 0;
         setGameOver(true);
         sound.gameOver();
-        return 0;
       }
-      return h - dmg;
-    });
-  };
+    },
+    [
+      adminSettings.godMode,
+      adminSettings.trapDamage,
+      flashDamage,
+      flashShieldBlock,
+      repelSingleEnemy,
+      showBannerMessage,
+    ],
+  );
 
-  // Reset for next level
   const advanceToNextChamber = () => {
     const nextN = n + 1;
     const nextL = makeLevel(nextN, seed + nextN * 101);
@@ -963,25 +2295,35 @@ export function MazeGame() {
       hasKey: false,
       hasShield: false,
       collectedOil: new Set(),
-      enemyX: nextL.enemyStart[0],
-      enemyY: nextL.enemyStart[1],
+      collectedSpiritBooks: new Set(),
+      enemies: makeInitialEnemies(nextL),
     };
+    input.current = { move: null, turns: 0, jump: false };
+    playerInvulnUntilRef.current = 0;
     setN(nextN);
+    setCompassIdx(2);
     setGotAnkhs(0);
     setHasKey(false);
     setHasShield(false);
     setWonChamber(false);
-    setChamberTimeLeft(Math.round(nextL.estimatedSeconds * (adminSettings.chamberTimeFactor || 1.0)));
+    setNearShadow(false);
+    setChamberTimeLeft(
+      Math.round(nextL.estimatedSeconds * (adminSettings.chamberTimeFactor || 1.0)),
+    );
     setTorchOil(100);
-    setEnemyStunnedUntil(0);
     setHint(null);
-    showBannerMessage(`Entered Chamber ${nextN + 1}! Find the Scarab Key & Sacred Ankhs.`);
+    setGuidePath([]);
+    showBannerMessage(`Entered Chamber ${toRoman(nextL.chamberNumber)}: ${nextL.chamberName}`);
   };
 
-  // Full restart after Game Over
   const restartFromChamberOne = () => {
+    retryRunRef.current = true;
+    guideUsesRef.current = 0;
+    setGuideUses(0);
     const startChamberIndex = adminSettings.startChamber ?? 0;
-    const firstL = makeLevel(startChamberIndex, seed + startChamberIndex * 101);
+    const nextSeed = createDistinctMazeSeed(startChamberIndex, seed);
+    setSeed(nextSeed);
+    const firstL = makeLevel(startChamberIndex, nextSeed + startChamberIndex * 101);
     game.current = {
       x: firstL.start[0],
       y: firstL.start[1],
@@ -990,72 +2332,185 @@ export function MazeGame() {
       hasKey: false,
       hasShield: false,
       collectedOil: new Set(),
-      enemyX: firstL.enemyStart[0],
-      enemyY: firstL.enemyStart[1],
+      collectedSpiritBooks: new Set(),
+      enemies: makeInitialEnemies(firstL),
     };
+    input.current = { move: null, turns: 0, jump: false };
+    playerInvulnUntilRef.current = 0;
+    const resetHearts = adminSettings.godMode ? 99 : adminSettings.initialHearts || 3;
+    heartsRef.current = resetHearts;
     setN(startChamberIndex);
-    setHearts(adminSettings.godMode ? 99 : (adminSettings.initialHearts || 3));
-    setChamberTimeLeft(Math.round(firstL.estimatedSeconds * (adminSettings.chamberTimeFactor || 1.0)));
+    setCompassIdx(2);
+    setHearts(resetHearts);
+    setChamberTimeLeft(
+      Math.round(firstL.estimatedSeconds * (adminSettings.chamberTimeFactor || 1.0)),
+    );
     setTorchOil(100);
     setGotAnkhs(0);
     setHasKey(false);
     setHasShield(false);
     setWonChamber(false);
     setGameOver(false);
+    setAbandoned(false);
+    setNearShadow(false);
     setTotalSeconds(0);
     setTotalSteps(0);
-    setEnemyStunnedUntil(0);
     moves.current = 0;
+    submitScore.reset();
     setHint(null);
+    setGuidePath([]);
   };
 
-  // Spirit Guide with Offline A* Fallback
-  const askGuide = async () => {
-    if (hint?.loading) return;
-    const g = game.current;
+  const startNewPlayer = () => {
+    retryRunRef.current = false;
+    guideUsesRef.current = 0;
+    setGuideUses(0);
+    const startChamberIndex = adminSettings.startChamber ?? 0;
+    const nextSeed = createDistinctMazeSeed(startChamberIndex, seed);
+    setSeed(nextSeed);
+    const firstLevel = makeLevel(startChamberIndex, nextSeed + startChamberIndex * 101);
+    const resetHearts = adminSettings.godMode ? 99 : adminSettings.initialHearts || 3;
 
-    const target = !g.hasKey
-      ? level.scarabKey
-      : level.ankhs.find(([ax, ay], i) => !g.collected.has(i)) || level.exit;
+    game.current = {
+      x: firstLevel.start[0],
+      y: firstLevel.start[1],
+      facing: 2,
+      collected: new Set(),
+      hasKey: false,
+      hasShield: false,
+      collectedOil: new Set(),
+      collectedSpiritBooks: new Set(),
+      enemies: makeInitialEnemies(firstLevel),
+    };
+    input.current = { move: null, turns: 0, jump: false };
+    moves.current = 0;
+    heartsRef.current = resetHearts;
+    torchOilRef.current = 100;
+    flashCooldownRef.current = 0;
+    isFlashingRef.current = false;
+    playerInvulnUntilRef.current = 0;
+    cameraShakeUntilRef.current = 0;
+    submitScore.reset();
+    localStorage.removeItem("pharaoh_name");
 
-    const path = findPath(level, [g.x, g.y], target, g.hasKey);
-    let offlineHint = "The spirits whisper: Keep exploring the corridors.";
-    if (path && path.length > 0) {
-      const [nx, ny] = path[0]!;
-      const dx = nx - g.x;
-      const dy = ny - g.y;
-      const dirName = dx === 1 ? "East" : dx === -1 ? "West" : dy === 1 ? "South" : "North";
-      const goalName = !g.hasKey ? "Scarab Key" : g.collected.size < level.ankhs.length ? "Sacred Ankh" : "Exit Pyramid";
-      offlineHint = `Walk ${dirName} towards the ${goalName}. (${path.length} paces remain).`;
-    }
+    setName("");
+    setNameError("");
+    setHasEnteredName(false);
+    setStarted(false);
+    setGameOver(false);
+    setAbandoned(false);
+    setWonChamber(false);
+    setShowTournament(false);
+    setN(startChamberIndex);
+    setCompassIdx(2);
+    setHearts(resetHearts);
+    setTorchOil(100);
+    setFlashCooldown(0);
+    setGotAnkhs(0);
+    setHasKey(false);
+    setHasShield(false);
+    setNearShadow(false);
+    setTotalSeconds(0);
+    setTotalSteps(0);
+    setChamberTimeLeft(
+      Math.round(firstLevel.estimatedSeconds * (adminSettings.chamberTimeFactor || 1.0)),
+    );
+    setHint(null);
+    setGuidePath([]);
+    setBanner(null);
+    setDamageFlash(false);
+    setShieldFlash(false);
+    if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+  };
 
-    const cv = canvasEl.current;
-    if (!cv) {
-      setHint({ loading: false, text: offlineHint });
+  const triggerExitGameOver = () => {
+    input.current.move = null;
+    input.current.turns = 0;
+    heartsRef.current = 0;
+    setHearts(0);
+    setAbandoned(true);
+    setGameOver(true);
+    setGuidePath([]);
+    setHint(null);
+    sound.gameOver();
+  };
+
+  const askGuide = () => {
+    if (guideUsesRef.current <= 0) {
+      showBannerMessage("Find an Ancient Papyrus Book to ask the Spirit Guide.");
       return;
     }
-
-    setHint({ loading: true });
-    try {
-      const res = await getRouteHint({
-        data: {
-          screenshot: cv.toDataURL("image/jpeg", 0.6),
-          map: asciiMap(level, g),
-          position: `column ${g.x}, row ${g.y}`,
-          facing: FACING_NAME[((g.facing % 4) + 4) % 4]!,
-        },
-      });
-      if (res.ok && res.text) {
-        setHint({ loading: false, text: res.text });
-      } else {
-        setHint({ loading: false, text: offlineHint });
-      }
-    } catch {
-      setHint({ loading: false, text: offlineHint });
-    }
+    guideUsesRef.current -= 1;
+    setGuideUses(guideUsesRef.current);
+    const g = game.current;
+    const res = computeSpiritGuide(
+      level,
+      [g.x, g.y],
+      g.facing,
+      g.collected,
+      g.hasKey,
+      g.enemies.map((e) => [e.x, e.y]),
+      g.hasKey && g.collected.size === level.ankhs.length,
+    );
+    setHint({ loading: false, text: res.text });
+    setGuidePath(res.path);
+    if (guideTimerRef.current) clearTimeout(guideTimerRef.current);
+    guideTimerRef.current = setTimeout(() => setGuidePath([]), 8000);
   };
 
-  const handleStartGame = (e: React.FormEvent) => {
+  const collectGuideBook = useCallback(() => {
+    guideUsesRef.current += 1;
+    setGuideUses(guideUsesRef.current);
+    showBannerMessage(`𓏛 Ancient Guide Book claimed! Spirit Guide uses: ${guideUsesRef.current}`);
+  }, [showBannerMessage]);
+
+  const handleCollectAnkh = useCallback((total: number) => setGotAnkhs(total), []);
+  const handleCollectKey = useCallback(() => {
+    setHasKey(true);
+    const missingAnkhs = Math.max(0, level.ankhs.length - game.current.collected.size);
+    showBannerMessage(
+      missingAnkhs > 0
+        ? `𓆣 Scarab Key found! Collect ${missingAnkhs} more Ankh${missingAnkhs === 1 ? "" : "s"} to open the Stone Gate.`
+        : "𓆣 Scarab Key found! The Stone Gate is opening.",
+    );
+  }, [level.ankhs.length, showBannerMessage]);
+  const handleCollectShield = useCallback(() => {
+    setHasShield(true);
+    showBannerMessage("🛡️ Sun Shield of Ra acquired! Will block 1 lethal attack.");
+  }, [showBannerMessage]);
+  const handleCollectOil = useCallback(() => {
+    setTorchOil(100);
+    torchOilRef.current = 100;
+    showBannerMessage("🏺 Torch replenished with sacred oil!");
+  }, [showBannerMessage]);
+  const handleLeapTrapSuccess = useCallback(
+    () => showBannerMessage("🦘 Leaped clean over the floor spikes!"),
+    [showBannerMessage],
+  );
+  const handleTrapHit = useCallback(() => handleDamage("trap"), [handleDamage]);
+  const handleFallingRockHit = useCallback(() => handleDamage("falling"), [handleDamage]);
+  const handleEnemyHit = useCallback((idx: number) => handleDamage("enemy", idx), [handleDamage]);
+  const handleGateBlocked = useCallback(() => {
+    const missingAnkhs = Math.max(0, level.ankhs.length - gotAnkhs);
+    const requirements = [
+      !hasKey ? "Scarab Key" : "",
+      missingAnkhs > 0 ? `${missingAnkhs} more Ankh${missingAnkhs === 1 ? "" : "s"}` : "",
+    ].filter(Boolean);
+    showBannerMessage(`𓉐 Stone Gate sealed — need ${requirements.join(" + ")}.`);
+  }, [gotAnkhs, hasKey, level.ankhs.length, showBannerMessage]);
+  const handleWin = useCallback(() => {
+    const newlyConquered = n + 1;
+    input.current.move = null;
+    setWonChamber(true);
+    submitScore.mutate({
+      chamberCount: newlyConquered,
+      timeSeconds: totalSecondsRef.current,
+      stepCount: moves.current,
+      retryExisting: retryRunRef.current,
+    });
+  }, [n, submitScore.mutate]);
+
+  const handleStartGame = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = name.trim();
     if (!cleanName) return;
@@ -1067,9 +2522,25 @@ export function MazeGame() {
       showBannerMessage("⚠️ Please choose an honorable Pharaoh name.");
       return;
     }
+    setCheckingName(true);
+    setNameError("");
+    try {
+      const { available } = await checkLeaderboardUsername({ data: { playerName: cleanName } });
+      if (!available) {
+        setNameError("Username already used. Choose another name or use Try Again.");
+        return;
+      }
+    } catch {
+      setNameError("Username could not be checked. Please try again.");
+      return;
+    } finally {
+      setCheckingName(false);
+    }
     localStorage.setItem("pharaoh_name", cleanName);
     setHasEnteredName(true);
     setStarted(true);
+    sound.startAmbience();
+    showBannerMessage(`Chamber ${toRoman(level.chamberNumber)}: ${level.chamberName}`);
   };
 
   const pad = (d: Dir) => ({
@@ -1082,14 +2553,35 @@ export function MazeGame() {
   });
 
   const fmtTotal = `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, "0")}`;
+  const gateRequirementsMet = hasKey && gotAnkhs === level.ankhs.length;
+  const difficulty = n < 2 ? "EASY" : n < 4 ? "NORMAL" : n < 7 ? "HARD" : "EXTREME";
+  const maxHeartsDisplay = Math.min(
+    5,
+    adminSettings.godMode ? 5 : adminSettings.initialHearts || 3,
+  );
 
   return (
-    <div style={{ position: "fixed", inset: 0, background: "#0c0603", fontFamily: "Georgia, 'Times New Roman', serif", color: "#f6e3b4", userSelect: "none" }}>
+    <div
+      ref={gameRootRef}
+      style={{
+        position: "fixed",
+        inset: 0,
+        background: "#0c0603",
+        fontFamily: "Georgia, 'Times New Roman', serif",
+        color: "#f6e3b4",
+        userSelect: "none",
+      }}
+    >
       {/* 3D First Person Viewport */}
       <Canvas
-        camera={{ position: [1, 0.65, 1], fov: 70 }}
+        shadows
+        camera={{ position: [1, 0.68, 1], fov: 72 }}
         dpr={[1, 2]}
-        gl={{ preserveDrawingBuffer: true }}
+        gl={{
+          preserveDrawingBuffer: true,
+          toneMapping: THREE.ACESFilmicToneMapping,
+          toneMappingExposure: 1.05,
+        }}
         onCreated={({ gl }) => {
           canvasEl.current = gl.domElement;
         }}
@@ -1100,39 +2592,22 @@ export function MazeGame() {
           game={game}
           input={input}
           moves={moves}
-          torchOil={torchOil}
-          hasKey={hasKey}
-          hasShield={hasShield}
-          gateOpen={hasKey}
-          isFlashing={isFlashing}
-          enemyStunnedUntil={enemyStunnedUntil}
-          onCollectAnkh={(total) => setGotAnkhs(total)}
-          onCollectKey={() => {
-            setHasKey(true);
-            showBannerMessage("𓆣 Scarab Key Found! The Ancient Stone Gate has opened.");
-          }}
-          onCollectShield={() => {
-            setHasShield(true);
-            showBannerMessage("🛡️ Sun Shield of Ra acquired! Will block 1 lethal attack.");
-          }}
-          onCollectOil={() => {
-            setTorchOil(100);
-            showBannerMessage("🏺 Torch replenished with sacred oil!");
-          }}
-          onLeapTrapSuccess={() => {
-            showBannerMessage("🦘 Leaped clean over the floor spikes!");
-          }}
-          onHitTrap={() => handleDamage("trap")}
-          onHitEnemy={() => handleDamage("enemy")}
-          onWin={() => {
-            const newlyConquered = n + 1;
-            setWonChamber(true);
-            submitScore.mutate({
-              chamberCount: newlyConquered,
-              timeSeconds: totalSeconds,
-              stepCount: moves.current,
-            });
-          }}
+          isPlayingRef={isPlayingRef}
+          torchOilRef={torchOilRef}
+          isFlashingRef={isFlashingRef}
+          cameraShakeUntilRef={cameraShakeUntilRef}
+          guidePath={guidePath}
+          onCollectAnkh={handleCollectAnkh}
+          onCollectKey={handleCollectKey}
+          onCollectShield={handleCollectShield}
+          onCollectOil={handleCollectOil}
+          onCollectGuideBook={collectGuideBook}
+          onLeapTrapSuccess={handleLeapTrapSuccess}
+          onHitTrap={handleTrapHit}
+          onHitFallingRock={handleFallingRockHit}
+          onGateBlocked={handleGateBlocked}
+          onHitEnemy={handleEnemyHit}
+          onWin={handleWin}
         />
       </Canvas>
 
@@ -1142,7 +2617,9 @@ export function MazeGame() {
           position: "absolute",
           inset: 0,
           pointerEvents: "none",
-          background: damageFlash ? "radial-gradient(circle, rgba(255,0,0,0) 40%, rgba(200,0,0,0.65) 100%)" : "transparent",
+          background: damageFlash
+            ? "radial-gradient(circle, rgba(255,0,0,0) 40%, rgba(200,0,0,0.65) 100%)"
+            : "transparent",
           boxShadow: damageFlash ? "inset 0 0 100px #ff1744" : "none",
           transition: "background 0.15s ease",
           zIndex: 10,
@@ -1155,7 +2632,9 @@ export function MazeGame() {
           position: "absolute",
           inset: 0,
           pointerEvents: "none",
-          background: shieldFlash ? "radial-gradient(circle, rgba(255,215,0,0) 30%, rgba(0,229,255,0.6) 100%)" : "transparent",
+          background: shieldFlash
+            ? "radial-gradient(circle, rgba(255,215,0,0) 30%, rgba(0,229,255,0.6) 100%)"
+            : "transparent",
           boxShadow: shieldFlash ? "inset 0 0 120px #00e5ff" : "none",
           transition: "background 0.2s ease",
           zIndex: 10,
@@ -1169,7 +2648,7 @@ export function MazeGame() {
             position: "absolute",
             inset: 0,
             pointerEvents: "none",
-            boxShadow: "inset 0 0 80px rgba(180,0,30,0.45)",
+            boxShadow: "inset 0 0 85px rgba(180,0,30,0.5)",
             zIndex: 8,
           }}
         />
@@ -1190,53 +2669,193 @@ export function MazeGame() {
 
       {/* In-Game First-Person HUD */}
       {started && !gameOver && (
-        <div style={{ position: "absolute", top: 12, left: 16, right: 16, display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 10, zIndex: 20 }}>
-          {/* Left: Hearts & Shield & Chamber Info */}
-          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-            <div style={{ ...panel, padding: "8px 14px", display: "flex", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 13, letterSpacing: 1, opacity: 0.8 }}>LIVES:</span>
-              <span style={{ fontSize: 20 }}>
-                {Array.from({ length: 3 }).map((_, i) => (
-                  <span key={i} style={{ color: i < hearts ? "#ff3344" : "#555" }}>
-                    {i < hearts ? "❤️" : "🖤"}
-                  </span>
-                ))}
+        <div
+          style={{
+            position: "absolute",
+            top: 12,
+            left: 16,
+            right: 16,
+            display: "flex",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 10,
+            zIndex: 20,
+          }}
+        >
+          {/* Left: Hearts, Shield, Chamber & Navigation */}
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <div
+              style={{
+                ...panel,
+                padding: "8px 14px",
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              <span style={{ fontSize: 12, letterSpacing: 1, opacity: 0.8 }}>LIVES:</span>
+              <span style={{ fontSize: 18 }}>
+                {adminSettings.godMode ? (
+                  <span style={{ color: gold, fontWeight: "bold" }}>∞ GOD</span>
+                ) : (
+                  Array.from({ length: maxHeartsDisplay }).map((_, i) => (
+                    <span key={i} style={{ color: i < hearts ? "#ff3344" : "#555" }}>
+                      {i < hearts ? "❤️" : "🖤"}
+                    </span>
+                  ))
+                )}
               </span>
               {hasShield && (
-                <span title="Sun Shield Active (Blocks 1 Hit)" style={{ color: "#00e5ff", fontSize: 18, borderLeft: "1px solid rgba(242,193,78,0.3)", paddingLeft: 8 }}>
+                <span
+                  title="Sun Shield Active (Blocks 1 Hit)"
+                  style={{
+                    color: "#00e5ff",
+                    fontSize: 15,
+                    borderLeft: "1px solid rgba(242,193,78,0.3)",
+                    paddingLeft: 8,
+                  }}
+                >
                   🛡️ SHIELD
                 </span>
               )}
             </div>
 
-            <div style={{ ...panel, padding: "8px 14px", letterSpacing: 2 }}>
+            <div style={{ ...panel, padding: "8px 14px", letterSpacing: 1.5 }}>
               <span style={{ fontSize: 12, opacity: 0.7 }}>CHAMBER </span>
-              <span style={{ fontSize: 18, color: gold, fontWeight: "bold" }}>
-                {["I", "II", "III", "IV", "V", "VI", "VII", "VIII"][n] ?? n + 1}
+              <span style={{ fontSize: 17, color: gold, fontWeight: "bold" }}>
+                {toRoman(level.chamberNumber)}
+              </span>
+              <span style={{ fontSize: 12, opacity: 0.75, marginLeft: 8 }}>
+                · {level.chamberName}
               </span>
             </div>
 
-            <button style={{ ...btn, fontSize: 13, padding: "6px 12px" }} onClick={() => setShowTournament(true)}>
-              🏆 Hall of Pharaohs
+            <div
+              style={{
+                ...panel,
+                padding: "8px 12px",
+                fontSize: 12,
+                letterSpacing: 1.5,
+                color: gold,
+              }}
+            >
+              🧭 {COMPASS_LABEL[compassIdx]}
+            </div>
+            <div
+              style={{ ...panel, padding: "8px 12px", fontSize: 11, color: "#ffb74d" }}
+              title={`${level.traps.length} floor traps · ${level.fallingTraps.length} falling stones`}
+            >
+              ⚠ {difficulty} · {level.traps.length + level.fallingTraps.length} TRAPS
+            </div>
+
+            {!isFullscreen && (
+              <button
+                style={{ ...btn, fontSize: 12, padding: "7px 11px" }}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  setShowTournament(true);
+                }}
+              >
+                🏆 Ranks
+              </button>
+            )}
+            {!isFullscreen && (
+              <a
+                href="/leaderboard"
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{ ...btn, fontSize: 12, padding: "7px 11px", textDecoration: "none" }}
+                title="Open Live Full-Screen Leaderboard Dashboard"
+              >
+                📺 Live Board
+              </a>
+            )}
+            <button
+              style={{ ...btn, fontSize: 12, padding: "7px 10px" }}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                toggleMute();
+              }}
+              title="Mute / Unmute Sound"
+            >
+              {muted ? "🔇" : "🔊"}
             </button>
-            <a href="/admin" style={{ ...btn, fontSize: 13, padding: "6px 12px", textDecoration: "none", opacity: 0.85 }} title="Admin Control Center">
-              ⚙️ Admin
-            </a>
+            <button
+              style={{ ...btn, fontSize: 12, padding: "7px 10px" }}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                toggleFullscreen();
+              }}
+              title="Toggle Fullscreen"
+            >
+              {isFullscreen ? "🗗" : "⛶"}
+            </button>
+            {!isFullscreen && (
+              <a
+                href="/admin"
+                style={{
+                  ...btn,
+                  fontSize: 12,
+                  padding: "7px 10px",
+                  textDecoration: "none",
+                  opacity: 0.85,
+                }}
+                title="Admin Control Center"
+              >
+                ⚙️
+              </a>
+            )}
+            <button
+              style={{
+                ...btn,
+                fontSize: 12,
+                padding: "7px 11px",
+                borderColor: "#ff5252",
+                color: "#ff8a80",
+                background: "rgba(90,15,15,0.8)",
+              }}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                triggerExitGameOver();
+              }}
+              title="Exit current expedition (Game Over)"
+            >
+              🚪 Exit
+            </button>
           </div>
 
-          {/* Right: Estimated Chamber Time Countdown, Torch Oil, Key & Ankhs */}
+          {/* Right: Heart Timer, Torch Oil, Key & Ankhs */}
           <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-            {/* Chamber Time countdown */}
             <div style={{ ...panel, padding: "8px 14px", minWidth: 130 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, opacity: 0.8 }}>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  fontSize: 12,
+                  opacity: 0.8,
+                }}
+              >
                 <span>HEART TIMER</span>
-                <span style={{ color: chamberTimeLeft < 15 ? "#ff5252" : gold, fontWeight: "bold" }}>{chamberTimeLeft}s</span>
+                <span
+                  style={{ color: chamberTimeLeft < 15 ? "#ff5252" : gold, fontWeight: "bold" }}
+                >
+                  {(adminSettings.chamberTimeFactor || 1) >= 500 ? "∞" : `${chamberTimeLeft}s`}
+                </span>
               </div>
-              <div style={{ width: "100%", height: 5, background: "#332014", marginTop: 4, borderRadius: 3, overflow: "hidden" }}>
+              <div
+                style={{
+                  width: "100%",
+                  height: 5,
+                  background: "#332014",
+                  marginTop: 4,
+                  borderRadius: 3,
+                  overflow: "hidden",
+                }}
+              >
                 <div
                   style={{
                     height: "100%",
-                    width: `${Math.min(100, (chamberTimeLeft / level.estimatedSeconds) * 100)}%`,
+                    width: `${Math.min(100, (chamberTimeLeft / Math.max(1, level.estimatedSeconds)) * 100)}%`,
                     background: chamberTimeLeft < 15 ? "#ff3344" : gold,
                     transition: "width 0.3s linear",
                   }}
@@ -1244,22 +2863,62 @@ export function MazeGame() {
               </div>
             </div>
 
-            {/* Torch Oil */}
-            <div style={{ ...panel, padding: "8px 14px", display: "flex", alignItems: "center", gap: 8 }}>
+            <div
+              style={{
+                ...panel,
+                padding: "8px 14px",
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
               <span style={{ fontSize: 18 }}>🔥</span>
-              <div style={{ fontSize: 14, fontWeight: "bold", color: torchOil < 25 ? "#ff5252" : gold }}>
-                {Math.round(torchOil)}%
+              <div
+                style={{
+                  fontSize: 14,
+                  fontWeight: "bold",
+                  color: torchOil < 25 ? "#ff5252" : gold,
+                }}
+              >
+                {adminSettings.infiniteTorch ? "∞" : `${Math.round(torchOil)}%`}
               </div>
             </div>
 
-            {/* Scarab Key & Ankhs */}
-            <div style={{ ...panel, padding: "8px 14px", display: "flex", alignItems: "center", gap: 12 }}>
-              <span title={hasKey ? "Scarab Key Acquired (Gate Open)" : "Find the Scarab Key to open the Stone Gate"} style={{ fontSize: 18, opacity: hasKey ? 1 : 0.4 }}>
-                𓆣 {hasKey ? "UNLOCKED" : "LOCKED"}
+            <div
+              style={{
+                ...panel,
+                padding: "8px 14px",
+                display: "flex",
+                alignItems: "center",
+                gap: 12,
+              }}
+            >
+              <span
+                title={
+                  gateRequirementsMet
+                    ? "Scarab Key and all Ankhs collected. Stone Gate open."
+                    : `Stone Gate requires the Scarab Key and all ${level.ankhs.length} Ankhs.`
+                }
+                style={{
+                  fontSize: 13,
+                  color: gateRequirementsMet ? "#81c784" : "#ffb74d",
+                  opacity: 0.95,
+                }}
+              >
+                𓉐 {gateRequirementsMet ? "GATE OPEN" : "GATE LOCKED"}
+                <br />
+                <span style={{ fontSize: 10, color: "#f6e3b4" }}>
+                  𓆣 {hasKey ? "✓" : "✗"} KEY · ☥ {gotAnkhs}/{level.ankhs.length}
+                </span>
               </span>
-              <span style={{ fontSize: 18, color: gold }}>
-                ☥ {gotAnkhs} / {level.ankhs.length}
-              </span>
+              {level.enemies.length > 1 && (
+                <span
+                  style={{ fontSize: 12, color: "#ff8a80" }}
+                  title="Active Anubis Shadows in this Chamber"
+                >
+                  💀×{level.enemies.length}
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -1267,8 +2926,28 @@ export function MazeGame() {
 
       {/* Floating Center Banner Notifications */}
       {banner && (
-        <div style={{ position: "absolute", top: 85, left: "50%", transform: "translateX(-50%)", zIndex: 30, pointerEvents: "none" }}>
-          <div style={{ ...panel, padding: "10px 24px", color: gold, fontSize: 16, letterSpacing: 1.5, textAlign: "center", border: `2px solid ${gold}`, background: "rgba(35,18,8,0.95)" }}>
+        <div
+          style={{
+            position: "absolute",
+            top: 88,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 30,
+            pointerEvents: "none",
+          }}
+        >
+          <div
+            style={{
+              ...panel,
+              padding: "10px 24px",
+              color: gold,
+              fontSize: 15,
+              letterSpacing: 1.5,
+              textAlign: "center",
+              border: `2px solid ${gold}`,
+              background: "rgba(35,18,8,0.95)",
+            }}
+          >
             {banner}
           </div>
         </div>
@@ -1276,7 +2955,16 @@ export function MazeGame() {
 
       {/* Action Defense Buttons (Jump & Torch Flare) */}
       {started && !gameOver && !wonChamber && (
-        <div style={{ position: "absolute", right: 200, bottom: 24, display: "flex", gap: 10, zIndex: 25 }}>
+        <div
+          style={{
+            position: "absolute",
+            right: 200,
+            bottom: 24,
+            display: "flex",
+            gap: 10,
+            zIndex: 25,
+          }}
+        >
           <button
             style={{
               ...btn,
@@ -1286,7 +2974,10 @@ export function MazeGame() {
               borderRadius: 8,
               border: `2px solid ${gold}`,
             }}
-            onClick={triggerJump}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              triggerJump();
+            }}
             title="Press Spacebar to Leap over spike traps!"
           >
             🦘 JUMP [Space]
@@ -1302,26 +2993,70 @@ export function MazeGame() {
               borderRadius: 8,
               border: `2px solid ${flashCooldown > 0 ? "#666" : "#ffb300"}`,
             }}
-            onClick={triggerTorchFlash}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              triggerTorchFlash();
+            }}
             disabled={flashCooldown > 0}
-            title="Press F to blind and stun Anubis Shadow!"
+            title="Press F to blind and stun Anubis Shadows!"
           >
             🔦 FLARE {flashCooldown > 0 ? `(${flashCooldown}s)` : "[F]"}
           </button>
         </div>
       )}
 
-      {/* Spirit Guide Hint & First-Person Controls Guide */}
+      {/* Spirit Guide Hint & Controls Guide */}
       {started && !gameOver && !wonChamber && (
-        <div style={{ position: "absolute", left: 16, bottom: 20, maxWidth: 360, display: "grid", gap: 8, zIndex: 20 }}>
-          <button style={{ ...btn, padding: "8px 14px", justifySelf: "start" }} onClick={askGuide} disabled={hint?.loading}>
-            𓂀 {hint?.loading ? "The spirits are peering through the mist…" : "Ask the Spirit Guide"}
+        <div
+          style={{
+            position: "absolute",
+            left: 16,
+            bottom: 20,
+            maxWidth: 360,
+            display: "grid",
+            gap: 8,
+            zIndex: 20,
+          }}
+        >
+          <button
+            style={{ ...btn, padding: "8px 14px", justifySelf: "start" }}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              askGuide();
+            }}
+            disabled={hint?.loading || guideUses <= 0}
+          >
+            𓂀 {hint?.loading ? "The spirits are peering through the mist…" : "Ask the Spirit Guide"}{" "}
+            ({guideUses})
           </button>
           {hint && !hint.loading && (
-            <div style={{ ...panel, padding: 12, fontSize: 14, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>
+            <div
+              style={{
+                ...panel,
+                padding: 12,
+                fontSize: 14,
+                lineHeight: 1.5,
+                whiteSpace: "pre-wrap",
+              }}
+            >
               {hint.text}
               <div>
-                <button onClick={() => setHint(null)} style={{ background: "none", border: "none", color: gold, cursor: "pointer", padding: 0, marginTop: 6, fontSize: 12 }}>
+                <button
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    setHint(null);
+                    setGuidePath([]);
+                  }}
+                  style={{
+                    background: "none",
+                    border: "none",
+                    color: gold,
+                    cursor: "pointer",
+                    padding: 0,
+                    marginTop: 6,
+                    fontSize: 12,
+                  }}
+                >
                   Dismiss
                 </button>
               </div>
@@ -1335,17 +3070,35 @@ export function MazeGame() {
 
       {/* Mobile Touch On-Screen D-Pad */}
       {started && !gameOver && !wonChamber && (
-        <div style={{ position: "absolute", right: 20, bottom: 24, display: "grid", gridTemplateColumns: "repeat(3, 54px)", gap: 6, touchAction: "none", zIndex: 20 }}>
-          {([
-            ["", null],
-            ["▲", [0, -1]],
-            ["", null],
-            ["◀", [-1, 0]],
-            ["▼", [0, 1]],
-            ["▶", [1, 0]],
-          ] as [string, Dir | null][]).map(([l, d], i) =>
+        <div
+          style={{
+            position: "absolute",
+            right: 20,
+            bottom: 24,
+            display: "grid",
+            gridTemplateColumns: "repeat(3, 54px)",
+            gap: 6,
+            touchAction: "none",
+            zIndex: 20,
+          }}
+        >
+          {(
+            [
+              ["", null],
+              ["▲", [0, -1]],
+              ["", null],
+              ["◀", [-1, 0]],
+              ["▼", [0, 1]],
+              ["▶", [1, 0]],
+            ] as [string, Dir | null][]
+          ).map(([l, d], i) =>
             d ? (
-              <button key={i} aria-label={l} {...pad(d)} style={{ ...btn, height: 54, fontSize: 22, borderRadius: 8, padding: 0 }}>
+              <button
+                key={i}
+                aria-label={l}
+                {...pad(d)}
+                style={{ ...btn, height: 54, fontSize: 22, borderRadius: 8, padding: 0 }}
+              >
                 {l}
               </button>
             ) : (
@@ -1355,32 +3108,61 @@ export function MazeGame() {
         </div>
       )}
 
-      {/* START SCREEN: Asks for Username & Introduces First-Person Expedition & Defense Rules */}
+      {/* START SCREEN */}
       {!started && !hasEnteredName && (
-        <div style={{ position: "fixed", inset: 0, zIndex: 50, display: "grid", placeItems: "center", background: "rgba(12,6,3,0.92)", backdropFilter: "blur(6px)" }}>
-          <div style={{ textAlign: "center", width: "min(490px, 92vw)", padding: "36px 28px", border: `2px solid ${gold}`, background: "rgba(35,18,8,0.97)", boxShadow: "0 8px 32px rgba(0,0,0,0.8)" }}>
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 50,
+            display: "grid",
+            placeItems: "center",
+            background: "rgba(12,6,3,0.92)",
+            backdropFilter: "blur(6px)",
+          }}
+        >
+          <div
+            style={{
+              textAlign: "center",
+              width: "min(510px, 92vw)",
+              padding: "34px 28px",
+              border: `2px solid ${gold}`,
+              background: "rgba(35,18,8,0.97)",
+              boxShadow: "0 8px 32px rgba(0,0,0,0.8)",
+            }}
+          >
             <div style={{ fontSize: 44, color: gold }}>𓂀</div>
-            <h1 style={{ fontSize: 32, color: gold, letterSpacing: 4, margin: "8px 0" }}>TOMB OF ANUBIS</h1>
-            <p style={{ fontSize: 14, opacity: 0.85, lineHeight: 1.6, margin: "14px 0" }}>
-              A First-Person 3D Egyptian Tomb Puzzle. You have <strong>3 Hearts</strong>.
-              <br />
-              <strong>Defense Tactics:</strong>
-              <br />
-              • Press <strong>Spacebar</strong> to <strong>Jump</strong> over floor spike traps!
-              <br />
-              • Press <strong>F</strong> to blast a <strong>Torch Flare</strong> that blinds & stuns the Anubis Shadow!
-              <br />
-              • Collect the glowing <strong>Sun Shield of Ra (🛡️)</strong> to block 1 fatal hit!
+            <h1 style={{ fontSize: 32, color: gold, letterSpacing: 4, margin: "8px 0" }}>
+              TOMB OF ANUBIS
+            </h1>
+            <p style={{ fontSize: 14, opacity: 0.88, lineHeight: 1.6, margin: "12px 0" }}>
+              First-Person 3D Egyptian Tomb Survival. Conquer endless Chambers, outwit multiple{" "}
+              <strong>Anubis Shadows</strong>, and claim the Hall of Pharaohs.
+              <br />• <strong>Spacebar</strong>: Jump over floor spike traps
+              <br />• <strong>F Key</strong>: Blast a <strong>Torch Flare</strong> to blind &amp;
+              repel Shadows
+              <br />• <strong>Sun Shield of Ra (🛡️)</strong>: Blocks 1 lethal strike
             </p>
 
-            <form onSubmit={handleStartGame} style={{ display: "grid", gap: 12, marginTop: 20 }}>
+            <form onSubmit={handleStartGame} style={{ display: "grid", gap: 12, marginTop: 18 }}>
               <div style={{ textAlign: "left" }}>
-                <label style={{ fontSize: 12, color: gold, letterSpacing: 1.5, display: "block", marginBottom: 6 }}>
+                <label
+                  style={{
+                    fontSize: 12,
+                    color: gold,
+                    letterSpacing: 1.5,
+                    display: "block",
+                    marginBottom: 6,
+                  }}
+                >
                   ENTER EXPLORER / PHARAOH NAME:
                 </label>
                 <input
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    setNameError("");
+                  }}
                   maxLength={24}
                   required
                   placeholder="e.g. Ramses the Bold"
@@ -1394,11 +3176,16 @@ export function MazeGame() {
                     fontSize: 16,
                   }}
                 />
+                {nameError && (
+                  <p role="alert" style={{ color: "#ff8a80", fontSize: 13, margin: "8px 0 0" }}>
+                    {nameError}
+                  </p>
+                )}
               </div>
 
               <button
                 type="submit"
-                disabled={!name.trim()}
+                disabled={!name.trim() || checkingName}
                 style={{
                   ...btn,
                   padding: "14px 28px",
@@ -1406,20 +3193,41 @@ export function MazeGame() {
                   color: "#2a1606",
                   fontSize: 17,
                   letterSpacing: 2,
-                  marginTop: 8,
+                  marginTop: 6,
                 }}
               >
-                ENTER THE TOMB
+                {checkingName ? "CHECKING USERNAME…" : "ENTER THE TOMB"}
               </button>
             </form>
 
-            <div style={{ marginTop: 18, display: "flex", justifyContent: "center", gap: 16 }}>
+            <div
+              style={{
+                marginTop: 18,
+                display: "flex",
+                justifyContent: "center",
+                gap: 16,
+                flexWrap: "wrap",
+              }}
+            >
               <button
                 onClick={() => setShowTournament(true)}
-                style={{ background: "none", border: "none", color: "#f6e3b4", textDecoration: "underline", cursor: "pointer", fontSize: 14 }}
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: "#f6e3b4",
+                  textDecoration: "underline",
+                  cursor: "pointer",
+                  fontSize: 14,
+                }}
               >
-                🏆 View Tournament Leaderboard
+                🏆 Quick Leaderboard
               </button>
+              <a
+                href="/leaderboard"
+                style={{ color: "#80cbc4", textDecoration: "underline", fontSize: 14 }}
+              >
+                📺 Full-Screen Live Dashboard
+              </a>
               <a
                 href="/admin"
                 style={{ color: gold, textDecoration: "underline", fontSize: 13, opacity: 0.9 }}
@@ -1431,16 +3239,34 @@ export function MazeGame() {
         </div>
       )}
 
-      {/* LEVEL CONQUERED (SEAMLESS TRANSITION BANNER) */}
+      {/* LEVEL CONQUERED */}
       {wonChamber && (
-        <div style={{ position: "fixed", inset: 0, zIndex: 60, display: "grid", placeItems: "center", background: "rgba(10,5,2,0.85)", backdropFilter: "blur(4px)" }}>
-          <div style={{ textAlign: "center", width: "min(440px, 92vw)", padding: "32px 24px", border: `2px solid ${gold}`, background: "rgba(35,18,8,0.96)" }}>
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 60,
+            display: "grid",
+            placeItems: "center",
+            background: "rgba(10,5,2,0.85)",
+            backdropFilter: "blur(4px)",
+          }}
+        >
+          <div
+            style={{
+              textAlign: "center",
+              width: "min(450px, 92vw)",
+              padding: "32px 24px",
+              border: `2px solid ${gold}`,
+              background: "rgba(35,18,8,0.96)",
+            }}
+          >
             <div style={{ fontSize: 36, color: gold }}>𓋹</div>
-            <h2 style={{ fontSize: 28, color: gold, letterSpacing: 3, margin: "8px 0" }}>
-              CHAMBER {["I", "II", "III", "IV", "V", "VI", "VII"][n] ?? n + 1} ESCAPED!
+            <h2 style={{ fontSize: 27, color: gold, letterSpacing: 3, margin: "8px 0" }}>
+              CHAMBER {toRoman(level.chamberNumber)} ESCAPED!
             </h2>
             <p style={{ opacity: 0.85, lineHeight: 1.5 }}>
-              The golden pyramid transported you deeper into the catacombs. Total time: {fmtTotal} · {moves.current} steps.
+              {level.chamberName} conquered! Total time: {fmtTotal} · {moves.current} steps.
             </p>
 
             <button
@@ -1451,27 +3277,49 @@ export function MazeGame() {
                 background: gold,
                 color: "#2a1606",
                 border: "none",
-                fontSize: 18,
+                fontSize: 17,
                 letterSpacing: 2,
                 cursor: "pointer",
                 fontFamily: "inherit",
                 fontWeight: "bold",
               }}
             >
-              DESCEND TO NEXT CHAMBER ➔
+              DESCEND TO CHAMBER {toRoman(level.chamberNumber + 1)} ➔
             </button>
           </div>
         </div>
       )}
 
-      {/* GAME OVER SCREEN (ALL 3 HEARTS OVER -> RESTART FROM CHAMBER 1) */}
+      {/* GAME OVER SCREEN */}
       {gameOver && (
-        <div style={{ position: "fixed", inset: 0, zIndex: 70, display: "grid", placeItems: "center", background: "rgba(20,5,2,0.95)", backdropFilter: "blur(6px)" }}>
-          <div style={{ textAlign: "center", width: "min(460px, 92vw)", padding: "36px 28px", border: "2px solid #ff3344", background: "rgba(30,10,6,0.98)" }}>
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 70,
+            display: "grid",
+            placeItems: "center",
+            background: "rgba(20,5,2,0.95)",
+            backdropFilter: "blur(6px)",
+          }}
+        >
+          <div
+            style={{
+              textAlign: "center",
+              width: "min(460px, 92vw)",
+              padding: "36px 28px",
+              border: "2px solid #ff3344",
+              background: "rgba(30,10,6,0.98)",
+            }}
+          >
             <div style={{ fontSize: 44, color: "#ff3344" }}>💀</div>
-            <h2 style={{ fontSize: 30, color: "#ff3344", letterSpacing: 4, margin: "8px 0" }}>EXPEDITION FAILED</h2>
+            <h2 style={{ fontSize: 30, color: "#ff3344", letterSpacing: 4, margin: "8px 0" }}>
+              {abandoned ? "EXPEDITION ABANDONED" : "EXPEDITION FAILED"}
+            </h2>
             <p style={{ opacity: 0.9, lineHeight: 1.6, fontSize: 15 }}>
-              All 3 hearts were lost to the pharaoh's curse.
+              {abandoned
+                ? `You exited the tomb during ${level.chamberName}.`
+                : `All hearts were lost to the pharaoh's curse in ${level.chamberName}.`}
               <br />
               <strong>Chambers Cleared:</strong> {n}
               <br />
@@ -1479,22 +3327,41 @@ export function MazeGame() {
             </p>
 
             {submitScore.isSuccess && (
-              <p style={{ color: gold, fontSize: 14 }}>Your tournament record has been carved into the Hall of Pharaohs.</p>
+              <p style={{ color: gold, fontSize: 14 }}>
+                {submitScore.data?.improved
+                  ? "Your best tournament record has been saved in the Hall of Pharaohs."
+                  : "Your previous best tournament record remains in the Hall of Pharaohs."}
+              </p>
+            )}
+            {submitScore.isError && (
+              <p role="alert" style={{ color: "#ff8a80", fontSize: 14 }}>
+                {submitScore.error instanceof Error
+                  ? submitScore.error.message
+                  : "The expedition score could not be saved."}
+              </p>
+            )}
+
+            {gameOverCountdown !== null && (
+              <p style={{ color: "#80cbc4", fontSize: 13 }}>
+                Opening the Hall of Pharaohs in {gameOverCountdown} seconds…
+              </p>
             )}
 
             <div style={{ display: "grid", gap: 12, marginTop: 20 }}>
-              <button
-                onClick={restartFromChamberOne}
-                style={{
-                  ...btn,
-                  padding: "14px 28px",
-                  background: gold,
-                  color: "#2a1606",
-                  fontSize: 17,
-                }}
-              >
-                TRY AGAIN (FROM CHAMBER I)
-              </button>
+              {allowTryAgain && (
+                <button
+                  onClick={restartFromChamberOne}
+                  style={{
+                    ...btn,
+                    padding: "14px 28px",
+                    background: gold,
+                    color: "#2a1606",
+                    fontSize: 17,
+                  }}
+                >
+                  TRY AGAIN (FROM CHAMBER I)
+                </button>
+              )}
 
               <button
                 onClick={() => setShowTournament(true)}
@@ -1502,13 +3369,32 @@ export function MazeGame() {
               >
                 🏆 View Tournament Leaderboard
               </button>
+
+              <a
+                href="/leaderboard"
+                style={{
+                  ...btn,
+                  background: "rgba(242,193,78,0.12)",
+                  color: "#80cbc4",
+                  textDecoration: "none",
+                  display: "block",
+                }}
+              >
+                📺 Open Full-Screen Live Leaderboard
+              </a>
             </div>
           </div>
         </div>
       )}
 
       {/* TOURNAMENT LEADERBOARD MODAL */}
-      {showTournament && <TournamentBoardView onClose={() => setShowTournament(false)} />}
+      {showTournament && (
+        <TournamentBoardView
+          playerName={name}
+          onClose={() => setShowTournament(false)}
+          onNewPlayer={startNewPlayer}
+        />
+      )}
     </div>
   );
 }

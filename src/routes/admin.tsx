@@ -1,7 +1,8 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { supabase } from "@/integrations/supabase/client";
+import type { RealtimeChannel } from "@supabase/supabase-js";
+import { supabase } from "@/lib/supabase";
 import {
   getGameSettings,
   saveGameSettings,
@@ -9,6 +10,8 @@ import {
   type GameSettings,
 } from "@/game/settings";
 import { toRoman } from "@/game/maze";
+import { LiveSpectator } from "@/game/LiveSpectator";
+import type { LivePlayerState } from "@/game/MazeGame";
 import {
   adminClearLeaderboard,
   adminDeleteLeaderboardEntry,
@@ -68,7 +71,15 @@ function AdminPage() {
   const [loginLoading, setLoginLoading] = useState(false);
 
   const [settings, setSettings] = useState<GameSettings>(() => getGameSettings());
-  const [activeTab, setActiveTab] = useState<"settings" | "leaderboard">("settings");
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const settingsChannelRef = useRef<RealtimeChannel | null>(null);
+  const [activeTab, setActiveTab] = useState<"settings" | "leaderboard" | "live">("settings");
+  const [livePlayers, setLivePlayers] = useState<LivePlayerState[]>([]);
+  const [selectedPlayerId, setSelectedPlayerId] = useState<string | null>(null);
+  const [liveConnection, setLiveConnection] = useState<"connecting" | "live" | "offline">(
+    "connecting",
+  );
   const [saveSuccess, setSaveSuccess] = useState(false);
 
   const [adminMessage, setAdminMessage] = useState<{ type: "ok" | "err"; text: string } | null>(
@@ -99,6 +110,79 @@ function AdminPage() {
       supabase.removeChannel(channel);
     };
   }, [isAuthenticated, qc, adminChannelId]);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const channel = supabase.channel("game-admin-controls", {
+      config: { private: false, presence: { key: "admin-settings" }, broadcast: { self: false } },
+    });
+    settingsChannelRef.current = channel;
+    channel.subscribe((status) => {
+      if (status !== "SUBSCRIBED") return;
+      const allowTryAgain = settingsRef.current.allowTryAgain;
+      void channel
+        .track({ role: "admin-controls", allowTryAgain })
+        .then(() =>
+          channel.send({ type: "broadcast", event: "game-settings", payload: { allowTryAgain } }),
+        )
+        .catch(() => {});
+    });
+    return () => {
+      if (settingsChannelRef.current === channel) settingsChannelRef.current = null;
+      void supabase.removeChannel(channel);
+    };
+  }, [isAuthenticated]);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const channel = supabase
+      .channel("live-game-spectators", { config: { private: false, broadcast: { self: false } } })
+      .on("broadcast", { event: "player-state" }, ({ payload }) => {
+        const player = payload as LivePlayerState;
+        if (
+          !player?.sessionId ||
+          !player.name ||
+          player.name.length > 24 ||
+          !Number.isFinite(player.sentAt) ||
+          Date.now() - player.sentAt > 3000 ||
+          !Number.isInteger(player.chamberIndex) ||
+          player.chamberIndex < 0 ||
+          player.chamberIndex > 50 ||
+          !Number.isFinite(player.x) ||
+          !Number.isFinite(player.y) ||
+          !Number.isFinite(player.facing) ||
+          !Array.isArray(player.enemies)
+        )
+          return;
+        setLivePlayers((current) => [
+          ...current.filter((entry) => entry.sessionId !== player.sessionId),
+          player,
+        ]);
+        setSelectedPlayerId((current) => current ?? player.sessionId);
+      })
+      .subscribe((status) => {
+        setLiveConnection(
+          status === "SUBSCRIBED"
+            ? "live"
+            : status === "CHANNEL_ERROR" || status === "TIMED_OUT"
+              ? "offline"
+              : "connecting",
+        );
+      });
+
+    const expireTimer = setInterval(() => {
+      const cutoff = Date.now() - 3000;
+      setLivePlayers((current) => current.filter((player) => player.sentAt >= cutoff));
+    }, 1000);
+
+    return () => {
+      clearInterval(expireTimer);
+      setLivePlayers([]);
+      setSelectedPlayerId(null);
+      setLiveConnection("offline");
+      void supabase.removeChannel(channel);
+    };
+  }, [isAuthenticated]);
 
   // Fetch all leaderboard entries for admin moderation (auto-refresh every 4s)
   const {
@@ -145,7 +229,7 @@ function AdminPage() {
       }
 
       if (!serverOk) {
-        // Direct client-side delete (works when RLS allows or Lovable publishable key has delete perms)
+        // Direct client-side delete as a fallback when database permissions allow it.
         const { error } = await supabase.from("leaderboard").delete().eq("id", id);
         if (error) {
           throw new Error(
@@ -192,10 +276,7 @@ function AdminPage() {
         if (!rows || rows.length === 0) return { ok: true as const, deletedCount: 0 };
 
         const ids = rows.map((r) => r.id);
-        const { error: delErr } = await supabase
-          .from("leaderboard")
-          .delete()
-          .in("id", ids);
+        const { error: delErr } = await supabase.from("leaderboard").delete().in("id", ids);
         if (delErr) {
           throw new Error(
             `Clear failed: ${delErr.message}. Add SUPABASE_SERVICE_ROLE_KEY to project secrets for full admin access.`,
@@ -243,14 +324,9 @@ function AdminPage() {
         setLoginError(res.error);
       }
     } catch {
-      if (username === "Admin" && password === "Chiki@2026") {
-        sessionStorage.setItem("pharaoh_admin_auth", "true");
-        sessionStorage.setItem("pharaoh_admin_user", username);
-        sessionStorage.setItem("pharaoh_admin_pass", password);
-        setIsAuthenticated(true);
-      } else {
-        setLoginError("Invalid Admin credentials. Access Denied.");
-      }
+      setLoginError(
+        "Could not verify admin credentials. Check the server connection and try again.",
+      );
     } finally {
       setLoginLoading(false);
     }
@@ -265,13 +341,39 @@ function AdminPage() {
 
   const handleSaveSettings = () => {
     saveGameSettings(settings);
+    publishTryAgainSetting(settings.allowTryAgain);
     setSaveSuccess(true);
     setTimeout(() => setSaveSuccess(false), 2500);
   };
 
+  const publishTryAgainSetting = (allowTryAgain: boolean) => {
+    const channel = settingsChannelRef.current;
+    if (!channel) return;
+    void channel.track({ role: "admin-controls", allowTryAgain }).catch(() => {});
+    void channel
+      .send({ type: "broadcast", event: "game-settings", payload: { allowTryAgain } })
+      .catch(() => {});
+  };
+
+  const handleTryAgainSettingChange = (allowTryAgain: boolean) => {
+    const nextSettings = { ...settings, allowTryAgain };
+    setSettings(nextSettings);
+    saveGameSettings(nextSettings);
+    publishTryAgainSetting(allowTryAgain);
+    setSaveSuccess(true);
+    setTimeout(() => setSaveSuccess(false), 2500);
+  };
+
+  const activeLivePlayers = livePlayers.filter((player) => Date.now() - player.sentAt < 3000);
+  const viewingPlayer =
+    activeLivePlayers.find((player) => player.sessionId === selectedPlayerId) ??
+    activeLivePlayers[0] ??
+    null;
+
   const handleResetSettings = () => {
     setSettings(DEFAULT_SETTINGS);
     saveGameSettings(DEFAULT_SETTINGS);
+    publishTryAgainSetting(DEFAULT_SETTINGS.allowTryAgain);
     setSaveSuccess(true);
     setTimeout(() => setSaveSuccess(false), 2500);
   };
@@ -450,6 +552,16 @@ function AdminPage() {
             >
               🏆 Leaderboard Manager
             </button>
+            <button
+              style={{
+                ...btn,
+                background: activeTab === "live" ? gold : panel.background,
+                color: activeTab === "live" ? "#2a1606" : gold,
+              }}
+              onClick={() => setActiveTab("live")}
+            >
+              Live Players
+            </button>
             <a
               href="/leaderboard"
               target="_blank"
@@ -472,6 +584,79 @@ function AdminPage() {
             </button>
           </div>
         </div>
+
+        {activeTab === "live" && (
+          <section style={{ ...panel, padding: "22px 24px" }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 16,
+                flexWrap: "wrap",
+                marginBottom: 16,
+              }}
+            >
+              <div>
+                <h2 style={{ color: gold, letterSpacing: 2, margin: 0, fontSize: 20 }}>
+                  LIVE PLAYER SPECTATOR
+                </h2>
+                <div
+                  style={{
+                    marginTop: 6,
+                    fontSize: 12,
+                    color: liveConnection === "live" ? "#81c784" : "#ffb74d",
+                  }}
+                >
+                  {liveConnection === "live" ? "● Realtime connected" : "● Realtime reconnecting"}
+                  {` · ${activeLivePlayers.length} players playing now`}
+                </div>
+              </div>
+              {activeLivePlayers.length > 0 && (
+                <label style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 13 }}>
+                  Player
+                  <select
+                    value={viewingPlayer?.sessionId ?? ""}
+                    onChange={(event) => setSelectedPlayerId(event.target.value)}
+                    style={{
+                      ...panel,
+                      color: "#f6e3b4",
+                      padding: "9px 12px",
+                      fontFamily: "inherit",
+                    }}
+                  >
+                    {activeLivePlayers.map((player) => (
+                      <option key={player.sessionId} value={player.sessionId}>
+                        {player.name} · Chamber {player.chamberIndex + 1}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+            {viewingPlayer ? (
+              <LiveSpectator player={viewingPlayer} />
+            ) : (
+              <div
+                style={{
+                  minHeight: 260,
+                  display: "grid",
+                  placeItems: "center",
+                  textAlign: "center",
+                  color: "#f6e3b4",
+                  opacity: 0.78,
+                  border: "1px solid rgba(242,193,78,0.25)",
+                  background: "rgba(0,0,0,0.18)",
+                  padding: 24,
+                }}
+              >
+                {liveConnection === "offline"
+                  ? "Supabase Realtime is unavailable. Check Broadcast access for the public live-game-spectators channel."
+                  : "Waiting for a player to enter the tomb. Start a game in another browser to see its live full-map top-down view here."}
+              </div>
+            )}
+          </section>
+        )}
 
         {/* TAB 1: GAME SETTINGS */}
         {activeTab === "settings" && (
@@ -668,6 +853,32 @@ function AdminPage() {
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div style={{ ...panel, padding: 16 }}>
+                <label
+                  style={{ color: gold, fontWeight: "bold", display: "block", marginBottom: 8 }}
+                >
+                  TRY AGAIN AFTER GAME OVER:
+                </label>
+                <button
+                  type="button"
+                  aria-pressed={settings.allowTryAgain}
+                  onClick={() => handleTryAgainSettingChange(!settings.allowTryAgain)}
+                  style={{
+                    ...btn,
+                    width: "100%",
+                    background: settings.allowTryAgain ? "rgba(76,175,80,0.22)" : "transparent",
+                    borderColor: settings.allowTryAgain ? "#4caf50" : "#ff9800",
+                    color: settings.allowTryAgain ? "#a5d6a7" : "#ffb74d",
+                  }}
+                >
+                  {settings.allowTryAgain ? "ON · SHOW TRY AGAIN" : "OFF · HIDDEN"}
+                </button>
+                <p style={{ fontSize: 12, opacity: 0.72, margin: "10px 0 0" }}>
+                  Changes apply immediately to players who are online, including players already on
+                  the Game Over screen. Default: OFF.
+                </p>
               </div>
 
               {/* Level / Chamber Warp (Up to 12 Chambers) */}

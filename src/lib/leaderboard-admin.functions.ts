@@ -15,8 +15,9 @@ const ClearBoardSchema = AuthSchema.extend({
 });
 
 function isValidAdmin(username: string, password: string): boolean {
-  const expectedUser = process.env["ADMIN_USERNAME"] || "Admin";
-  const expectedPass = process.env["ADMIN_PASSWORD"] || "Chiki@2026";
+  const expectedUser = process.env["ADMIN_USERNAME"];
+  const expectedPass = process.env["ADMIN_PASSWORD"];
+  if (!expectedUser || !expectedPass) return false;
   return username === expectedUser && password === expectedPass;
 }
 
@@ -29,43 +30,10 @@ export const adminVerifyLogin = createServerFn({ method: "POST" })
     return { ok: true as const };
   });
 
-// Helper: get a Supabase client with the best available key (service role > secret > publishable)
+// Admin database operations use a server-only Supabase secret key.
 async function getAdminSupabaseClient() {
-  const url = process.env["SUPABASE_URL"];
-  // Support both naming conventions: SUPABASE_SERVICE_ROLE_KEY (classic) and SUPABASE_SECRET_KEY (Lovable new)
-  const serviceKey = process.env["SUPABASE_SERVICE_ROLE_KEY"] || process.env["SUPABASE_SECRET_KEY"];
-  const publishableKey = process.env["SUPABASE_PUBLISHABLE_KEY"];
-
-  if (!url) throw new Error("SUPABASE_URL not set");
-
-  // Prefer service role key (full bypass); fall back to publishable key (Lovable gateway)
-  const key = serviceKey || publishableKey;
-  if (!key) throw new Error("No Supabase key available (SUPABASE_SERVICE_ROLE_KEY or SUPABASE_PUBLISHABLE_KEY)");
-
-  if (serviceKey) {
-    // Use the pre-built admin client which uses service role key
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    return supabaseAdmin;
-  }
-
-  // Build a fresh client with publishable key — on Lovable's platform the server-side
-  // publishable key routes through their connector gateway with elevated permissions
-  const { createClient } = await import("@supabase/supabase-js");
-  return createClient(url, key, {
-    global: {
-      fetch: (input, init) => {
-        const headers = new Headers(
-          typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined,
-        );
-        if (init?.headers) new Headers(init.headers).forEach((v, k) => headers.set(k, v));
-        // Strip bearer auth for new opaque keys — only send apikey header
-        if (key.startsWith("sb_")) headers.delete("Authorization");
-        headers.set("apikey", key);
-        return fetch(input, { ...init, headers });
-      },
-    },
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
+  const { supabaseAdmin } = await import("@/lib/supabase-admin.server");
+  return supabaseAdmin;
 }
 
 export const adminDeleteLeaderboardEntry = createServerFn({ method: "POST" })

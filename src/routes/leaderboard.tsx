@@ -352,21 +352,6 @@ function LiveLeaderboardPage() {
             >
               🎮 Play Game
             </a>
-            <a
-              href="/admin"
-              style={{
-                background: "rgba(255,255,255,0.06)",
-                border: "1px solid rgba(242,193,78,0.45)",
-                color: gold,
-                padding: "8px 14px",
-                borderRadius: 6,
-                textDecoration: "none",
-                fontSize: 13,
-                fontWeight: "bold",
-              }}
-            >
-              ⚙️ Admin
-            </a>
           </div>
         </header>
 

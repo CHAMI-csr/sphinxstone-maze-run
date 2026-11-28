@@ -1279,6 +1279,59 @@ const Scene = memo(function Scene({
 });
 
 const gold = "#f2c14e";
+const START_GUIDE_TEXT = {
+  en: {
+    language: "Language",
+    promptTitle: "QUICK START GUIDE?",
+    guideTitle: "HOW TO SURVIVE THE TOMB",
+    prompt: "Would you like a short guide to the controls and objectives before you enter?",
+    show: "📜 SHOW GUIDE",
+    skip: "SKIP GUIDE",
+    move: "move forward or backward",
+    turn: "turn",
+    jump: "jump over floor spikes and falling stones",
+    flare: "use a torch flare to stun nearby Anubis Shadows",
+    gate: "Collect the Scarab Key and every Ankh to unlock the Stone Gate",
+    items: "Collect oil jars to refill your torch; papyrus books grant Spirit Guide uses",
+    heartbeat: "Listen for the heartbeat: it grows faster as a Shadow gets closer",
+    continue: "GOT IT — CONTINUE",
+  },
+  si: {
+    language: "භාෂාව",
+    promptTitle: "ඉක්මන් ආරම්භක මඟපෙන්වීමක් ඕනෑද?",
+    guideTitle: "සොහොන් ගැබේ ජීවත්ව සිටින්නේ මෙහෙමයි",
+    prompt: "ඇතුළු වීමට පෙර පාලන සහ අරමුණු ගැන කෙටි මඟපෙන්වීමක් බලන්න කැමතිද?",
+    show: "📜 මඟපෙන්වීම පෙන්වන්න",
+    skip: "මඟපෙන්වීම මඟහරින්න",
+    move: "ඉදිරියට හෝ පසුපසට යන්න",
+    turn: "හැරෙන්න",
+    jump: "බිම ඇති කටු සහ ඉහළින් වැටෙන ගල් මතින් පනින්න",
+    flare: "ළඟ සිටින අනුබිස් සෙවණැලි මොහොතකට නවත්වන්න පන්දම් එළිය භාවිත කරන්න",
+    gate: "ගල් දොර අරින්න Scarab යතුර සහ සියලු අන්ක් ලකුණු එකතු කරන්න",
+    items: "පන්දම් තෙල් පුරවාගන්න තෙල් බඳුන් එකතු කරන්න; පැපිරස් පොත් Spirit Guide වාර ලබාදෙයි",
+    heartbeat: "හෘද ස්පන්දන හඬට සවන් දෙන්න: සෙවණැල්ල ළං වෙද්දී එය වේගවත් වෙයි",
+    continue: "තේරුණා — ඉදිරියට යන්න",
+  },
+  ta: {
+    language: "மொழி",
+    promptTitle: "விரைவு வழிகாட்டி வேண்டுமா?",
+    guideTitle: "கல்லறையில் உயிர் பிழைப்பது எப்படி",
+    prompt:
+      "உள்ளே செல்வதற்கு முன் கட்டுப்பாடுகள் மற்றும் இலக்குகள் பற்றிய சுருக்கமான வழிகாட்டியைப் பார்க்க விரும்புகிறீர்களா?",
+    show: "📜 வழிகாட்டியைக் காட்டு",
+    skip: "வழிகாட்டியைத் தவிர்",
+    move: "முன்னோக்கி அல்லது பின்னோக்கி நகரவும்",
+    turn: "திரும்பவும்",
+    jump: "தரை முட்களையும் மேலிருந்து விழும் கற்களையும் தாண்டிக் குதிக்கவும்",
+    flare: "அருகிலுள்ள அனுபிஸ் நிழல்களைத் தடுக்க தீப்பந்த ஒளியைப் பயன்படுத்தவும்",
+    gate: "கல் கதவைத் திறக்க ஸ்காரப் சாவியையும் எல்லா அங்க் சின்னங்களையும் சேகரிக்கவும்",
+    items:
+      "தீப்பந்த எண்ணெயை நிரப்ப எண்ணெய் குடுவைகளைச் சேகரிக்கவும்; பபைரஸ் புத்தகங்கள் Spirit Guide பயன்பாடுகளைத் தரும்",
+    heartbeat: "இதயத் துடிப்பு ஒலியைக் கேளுங்கள்: நிழல் நெருங்கும்போது அது வேகமாகும்",
+    continue: "புரிந்தது — தொடரவும்",
+  },
+} as const;
+
 const panel: React.CSSProperties = {
   background: "rgba(25,14,6,0.88)",
   border: `1px solid ${gold}`,
@@ -1683,6 +1736,9 @@ export function MazeGame() {
   const [checkingName, setCheckingName] = useState(false);
   const retryRunRef = useRef(false);
   const [hasEnteredName, setHasEnteredName] = useState(false);
+  const [startGuide, setStartGuide] = useState<"ask" | "guide" | "closed">("ask");
+  const [startGuideLanguage, setStartGuideLanguage] = useState<keyof typeof START_GUIDE_TEXT>("en");
+  const guideText = START_GUIDE_TEXT[startGuideLanguage];
 
   const [n, setN] = useState(() => adminSettings.startChamber ?? 0);
   const [seed, setSeed] = useState(() => createDistinctMazeSeed(adminSettings.startChamber ?? 0));
@@ -1890,7 +1946,7 @@ export function MazeGame() {
       if (timer) clearInterval(timer);
       void supabase.removeChannel(channel);
     };
-  }, [started, n, name, seed]);
+  }, [started, n, name, seed, level.ankhs.length]);
 
   const toggleFullscreen = async () => {
     try {
@@ -2199,6 +2255,7 @@ export function MazeGame() {
       qc.invalidateQueries({ queryKey: ["tournament_leaderboard"] });
     },
   });
+  const submitScoreMutate = submitScore.mutate;
 
   const repelSingleEnemy = useCallback(
     (enemyIndex: number) => {
@@ -2502,13 +2559,13 @@ export function MazeGame() {
     const newlyConquered = n + 1;
     input.current.move = null;
     setWonChamber(true);
-    submitScore.mutate({
+    submitScoreMutate({
       chamberCount: newlyConquered,
       timeSeconds: totalSecondsRef.current,
       stepCount: moves.current,
       retryExisting: retryRunRef.current,
     });
-  }, [n, submitScore.mutate]);
+  }, [n, submitScoreMutate]);
 
   const handleStartGame = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2790,21 +2847,6 @@ export function MazeGame() {
             >
               {isFullscreen ? "🗗" : "⛶"}
             </button>
-            {!isFullscreen && (
-              <a
-                href="/admin"
-                style={{
-                  ...btn,
-                  fontSize: 12,
-                  padding: "7px 10px",
-                  textDecoration: "none",
-                  opacity: 0.85,
-                }}
-                title="Admin Control Center"
-              >
-                ⚙️
-              </a>
-            )}
             <button
               style={{
                 ...btn,
@@ -2825,8 +2867,8 @@ export function MazeGame() {
           </div>
 
           {/* Right: Heart Timer, Torch Oil, Key & Ankhs */}
-          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-            <div style={{ ...panel, padding: "8px 14px", minWidth: 130 }}>
+          <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
+            <div style={{ ...panel, padding: "7px 10px", minWidth: 108 }}>
               <div
                 style={{
                   display: "flex",
@@ -2866,7 +2908,7 @@ export function MazeGame() {
             <div
               style={{
                 ...panel,
-                padding: "8px 14px",
+                padding: "7px 10px",
                 display: "flex",
                 alignItems: "center",
                 gap: 8,
@@ -2885,32 +2927,46 @@ export function MazeGame() {
             </div>
 
             <div
+              title={
+                gateRequirementsMet
+                  ? "Scarab Key and all Ankhs collected. Stone Gate open."
+                  : "Collect the Scarab Key and every Ankh to open the Stone Gate."
+              }
               style={{
                 ...panel,
-                padding: "8px 14px",
+                padding: "7px 9px",
+                minWidth: 138,
                 display: "flex",
-                alignItems: "center",
-                gap: 12,
+                flexDirection: "column",
+                gap: 4,
               }}
             >
-              <span
-                title={
-                  gateRequirementsMet
-                    ? "Scarab Key and all Ankhs collected. Stone Gate open."
-                    : `Stone Gate requires the Scarab Key and all ${level.ankhs.length} Ankhs.`
-                }
+              <div
                 style={{
-                  fontSize: 13,
+                  fontSize: 11,
+                  fontWeight: 900,
+                  letterSpacing: 0.4,
                   color: gateRequirementsMet ? "#81c784" : "#ffb74d",
-                  opacity: 0.95,
                 }}
               >
-                𓉐 {gateRequirementsMet ? "GATE OPEN" : "GATE LOCKED"}
-                <br />
-                <span style={{ fontSize: 10, color: "#f6e3b4" }}>
-                  𓆣 {hasKey ? "✓" : "✗"} KEY · ☥ {gotAnkhs}/{level.ankhs.length}
-                </span>
-              </span>
+                🏛 GATE · {gateRequirementsMet ? "OPEN" : "LOCKED"}
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
+                  <span style={{ color: "#f6e3b4" }}>🗝 KEY</span>
+                  <strong style={{ color: hasKey ? "#81c784" : "#ff8a80" }}>
+                    {hasKey ? "FOUND ✓" : "MISSING"}
+                  </strong>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
+                  <span style={{ color: "#f6e3b4" }}>☥ ANKHS</span>
+                  <strong
+                    style={{ color: gotAnkhs === level.ankhs.length ? "#81c784" : "#ffd180" }}
+                  >
+                    {gotAnkhs} / {level.ankhs.length}
+                  </strong>
+                </div>
+              </div>
               {level.enemies.length > 1 && (
                 <span
                   style={{ fontSize: 12, color: "#ff8a80" }}
@@ -3228,13 +3284,120 @@ export function MazeGame() {
               >
                 📺 Full-Screen Live Dashboard
               </a>
-              <a
-                href="/admin"
-                style={{ color: gold, textDecoration: "underline", fontSize: 13, opacity: 0.9 }}
-              >
-                ⚙️ Admin Sanctum
-              </a>
             </div>
+          </div>
+        </div>
+      )}
+
+      {!started && !hasEnteredName && startGuide !== "closed" && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="start-guide-title"
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 60,
+            display: "grid",
+            placeItems: "center",
+            padding: 16,
+            background: "rgba(8,4,2,0.94)",
+            backdropFilter: "blur(6px)",
+          }}
+        >
+          <div
+            style={{
+              width: "min(500px, 94vw)",
+              maxHeight: "88vh",
+              overflowY: "auto",
+              boxSizing: "border-box",
+              padding: "28px 24px",
+              textAlign: "center",
+              border: `2px solid ${gold}`,
+              background: "rgba(35,18,8,0.98)",
+              boxShadow: "0 8px 32px rgba(0,0,0,0.8)",
+            }}
+          >
+            <div style={{ fontSize: 38, color: gold }}>𓂀</div>
+            <h2
+              id="start-guide-title"
+              style={{ color: gold, letterSpacing: 2, margin: "8px 0 12px" }}
+            >
+              {startGuide === "ask" ? guideText.promptTitle : guideText.guideTitle}
+            </h2>
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 8,
+                color: "#f6e3b4",
+                fontSize: 13,
+                marginBottom: 12,
+              }}
+            >
+              {guideText.language}
+              <select
+                value={startGuideLanguage}
+                onChange={(event) =>
+                  setStartGuideLanguage(event.target.value as keyof typeof START_GUIDE_TEXT)
+                }
+                style={{ ...panel, color: "#f6e3b4", padding: "6px 10px", fontFamily: "inherit" }}
+              >
+                <option value="en">English</option>
+                <option value="si">සිංහල</option>
+                <option value="ta">தமிழ்</option>
+              </select>
+            </label>
+            {startGuide === "ask" ? (
+              <>
+                <p style={{ lineHeight: 1.6, opacity: 0.9 }}>{guideText.prompt}</p>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "center",
+                    gap: 10,
+                    flexWrap: "wrap",
+                    marginTop: 20,
+                  }}
+                >
+                  <button
+                    onClick={() => setStartGuide("guide")}
+                    style={{ ...btn, background: gold, color: "#2a1606" }}
+                  >
+                    {guideText.show}
+                  </button>
+                  <button onClick={() => setStartGuide("closed")} style={btn}>
+                    {guideText.skip}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div style={{ textAlign: "left", lineHeight: 1.8, color: "#f6e3b4", fontSize: 14 }}>
+                  <div>
+                    • <strong>W / S</strong> or <strong>↑ / ↓</strong>: {guideText.move}
+                  </div>
+                  <div>
+                    • <strong>A / D</strong> or <strong>← / →</strong>: {guideText.turn}
+                  </div>
+                  <div>
+                    • <strong>Space</strong>: {guideText.jump}
+                  </div>
+                  <div>
+                    • <strong>F</strong>: {guideText.flare}
+                  </div>
+                  <div>• {guideText.gate}</div>
+                  <div>• {guideText.items}</div>
+                  <div>• {guideText.heartbeat}</div>
+                </div>
+                <button
+                  onClick={() => setStartGuide("closed")}
+                  style={{ ...btn, background: gold, color: "#2a1606", marginTop: 20 }}
+                >
+                  {guideText.continue}
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}

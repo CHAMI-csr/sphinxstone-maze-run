@@ -1,7 +1,7 @@
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
-import { makeLevel } from "./maze";
+import { enemyKindFor, makeLevel } from "./maze";
 import type { LivePlayerState } from "./MazeGame";
 
 function createEgyptStoneTexture(kind: "wall" | "floor") {
@@ -278,10 +278,12 @@ function SpectatorScene({ player }: { player: LivePlayerState }) {
       )}
       {level.enemies.map((_, index) => {
         const position = player.enemies[index] ?? level.enemies[index]!;
+        const kind = enemyKindFor(level.chamberNumber, index);
+        const color = kind === "wraith" ? "#29c7c0" : kind === "sentinel" ? "#ff9a3c" : "#d64075";
         return (
           <mesh key={`enemy-${index}`} position={[position[0], 0.48, position[1]]}>
-            <sphereGeometry args={[0.3, 10, 8]} />
-            <meshStandardMaterial color="#3c123c" emissive="#6d145f" emissiveIntensity={0.8} />
+            <sphereGeometry args={[kind === "sentinel" ? 0.36 : 0.3, 10, 8]} />
+            <meshStandardMaterial color={color} emissive={color} emissiveIntensity={0.8} />
           </mesh>
         );
       })}

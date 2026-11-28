@@ -106,9 +106,9 @@ Controls shown in the game:
 - **Space:** jump; can vault floor spikes and avoid a falling stone if timed before impact.
 - **F / Flare button:** torch flare to stun/repel nearby Anubis Shadows; consumes cooldown.
 - **Ask the Spirit Guide:** follows a collected papyrus-book charge; each use points toward a key, uncollected Ankh or exit.
-- **Exit:** ends the active expedition and opens the game-over flow.
+- **Pause button or Escape:** pauses the chamber timer, ghost movement and game rendering. The pause menu offers resume and expedition exit.
 
-The HUD shows lives, current chamber/theme, compass direction, difficulty/trap count, heart timer, torch oil, key/gate state and Ankh progress. Low torch oil darkens the scene. A nearby ghost adds a red vignette.
+The HUD shows lives, current chamber/theme, compass direction, difficulty/trap count, heart timer, torch oil, key/gate state and Ankh progress. The pause menu has separate volume sliders for heartbeat/ghost/game effects and tomb ambience; values are saved in browser local storage. Low torch oil darkens the scene. A nearby ghost adds a red vignette.
 
 ## 5. Maze generation and map rules
 
@@ -146,7 +146,7 @@ The grid dimension is based on `cells = 4 + min(chamberIndex, 6) * 2 + max(0, ch
 | Papyrus Spirit Guide books | 30% chance per generated chamber to place one; one book gives one Guide use |
 | Oil jars | `2 + floor(chamberIndex / 2)` target count; pickup refills torch oil |
 | Sun Shield | One per chamber when a free reachable tile exists; absorbs one lethal hit |
-| Anubis Shadows | 1 in Chambers I–III, 2 in IV–VII, 3 from VIII onward |
+| Anubis Shadows | 1 in Chambers I–III, 2 in IV–VII, 3 from VIII onward. Stalkers chase at normal range, Wraiths move faster and chase farther, and Sentinels are larger, slower guards that pursue nearby players. |
 | Braziers | Decorative lights placed with spacing constraints |
 
 Floor traps prefer straight corridors and junctions. The existing maze test checks that floor traps are not placed in three-wall dead ends. The DFS maze itself naturally contains dead ends, so different run seeds produce different route choices and dead-end branches.
@@ -183,8 +183,12 @@ Guide charges start at zero. A rare papyrus book adds one charge. Using the Guid
 - Default torch drain: 1.2 percentage points per second; Slow uses 0.5; Infinite disables drain.
 - Default enemy move interval: 1 second; available presets are Normal, Slow (2.5s), Nightmare (0.5s), or Disabled.
 - Default trap damage: one heart. Admin presets include harmless, standard and three-heart damage.
-- Enemy movement uses grid pathfinding when close and patrol behavior otherwise. Flare stuns and repels enemies.
-- A baseline heartbeat runs during play. Its pulse gets faster/louder as the nearest ghost approaches; a stereo-panned whisper plays when the ghost enters proximity. The mute control disables audio.
+- Stalkers use standard chase and patrol behavior. Wraiths move faster and chase from farther away; Sentinels are slower and only pursue nearby players. Flare stuns and repels enemies.
+- A baseline heartbeat runs during play. Its pulse gets faster/louder as the nearest ghost approaches; a stereo-panned whisper plays when the ghost enters proximity. Pause settings control effects and ambience independently, with a mute toggle for both.
+
+## Achievements and chamber rewards
+
+Clearing a chamber grants five Relic Shards the first time that explorer clears it. One-time badges award bonus shards for escaping Chamber I, clearing without losing a heart, and finishing within 60% of the chamber's time limit. Progress is keyed to the explorer name and stored in that browser's `localStorage`; the pause menu displays the shard balance and badge collection. This progress is local and is not synchronized through Supabase.
 
 ## 7. Score and leaderboard
 
@@ -291,6 +295,7 @@ Main tests are `src/test/maze.test.ts` for maze/path/trap behavior and `src/test
 ## 13. Current caveats
 
 - Admin settings other than the live Try Again broadcast are browser-local, not a shared server-side settings record.
+- Relic Shards and achievements are stored per explorer name in local storage on the current browser; they do not transfer across devices or browsers.
 - Live spectator state depends on Supabase Broadcast and a player tab continuing to publish while the game is active; it is not a historical recording.
 - Leaderboard display caps fetched rows (up to 500 in the modal and 500 ranked/200 feed rows on the dashboard, then the UI limits the visible list). Very old records beyond those query caps may not appear in a view.
 - Server database actions require correct server environment variables and database policies. Client fallback delete/clear behavior depends on the permissions assigned to the public key.

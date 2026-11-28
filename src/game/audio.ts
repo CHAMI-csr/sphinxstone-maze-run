@@ -3,10 +3,36 @@
 
 let audioCtx: AudioContext | null = null;
 let muted = false;
+let paused = false;
+let effectsVolume = 0.8;
+let ambienceVolume = 0.35;
+let effectsBus: GainNode | null = null;
+let ambienceBus: GainNode | null = null;
 let ambientSource: AudioBufferSourceNode | null = null;
-let ambientGain: GainNode | null = null;
 let heartbeatTimeout: number | null = null;
 let heartbeatIntensity = 0.16;
+
+function getAudioBus(ctx: AudioContext, kind: "effects" | "ambience"): GainNode {
+  const existingBus = kind === "effects" ? effectsBus : ambienceBus;
+  if (existingBus) return existingBus;
+
+  const bus = ctx.createGain();
+  bus.gain.value = muted || paused ? 0 : kind === "effects" ? effectsVolume : ambienceVolume;
+  bus.connect(ctx.destination);
+  if (kind === "effects") {
+    effectsBus = bus;
+  } else {
+    ambienceBus = bus;
+  }
+  return bus;
+}
+
+function updateOutputVolume() {
+  if (!audioCtx) return;
+  const now = audioCtx.currentTime;
+  effectsBus?.gain.setTargetAtTime(muted || paused ? 0 : effectsVolume, now, 0.03);
+  ambienceBus?.gain.setTargetAtTime(muted || paused ? 0 : ambienceVolume, now, 0.03);
+}
 
 function getAudioContext(): AudioContext | null {
   if (muted) return null;
@@ -42,7 +68,7 @@ function playHeartbeatPulse() {
     gain.gain.setValueAtTime(peak, start);
     gain.gain.exponentialRampToValueAtTime(0.001, start + 0.17);
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(getAudioBus(ctx, "effects"));
     osc.start(start);
     osc.stop(start + 0.18);
   });
@@ -65,9 +91,30 @@ export const sound = {
 
   setMuted(next: boolean) {
     muted = next;
-    if (ambientGain && audioCtx) {
-      ambientGain.gain.setTargetAtTime(next ? 0 : 0.06, audioCtx.currentTime, 0.15);
-    }
+    updateOutputVolume();
+  },
+
+  getEffectsVolume(): number {
+    return effectsVolume;
+  },
+
+  setEffectsVolume(next: number) {
+    effectsVolume = Math.max(0, Math.min(1, next));
+    updateOutputVolume();
+  },
+
+  getAmbienceVolume(): number {
+    return ambienceVolume;
+  },
+
+  setAmbienceVolume(next: number) {
+    ambienceVolume = Math.max(0, Math.min(1, next));
+    updateOutputVolume();
+  },
+
+  setPaused(next: boolean) {
+    paused = next;
+    updateOutputVolume();
   },
 
   startAmbience() {
@@ -100,11 +147,10 @@ export const sound = {
 
       src.connect(filter);
       filter.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(getAudioBus(ctx, "ambience"));
       src.start();
 
       ambientSource = src;
-      ambientGain = gain;
     } catch {
       // Ignore audio autoplay errors
     }
@@ -118,7 +164,6 @@ export const sound = {
       // Ignore
     }
     ambientSource = null;
-    ambientGain = null;
   },
 
   // Soft gritty footstep on sandstone
@@ -142,7 +187,7 @@ export const sound = {
 
     osc.connect(filter);
     filter.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(getAudioBus(ctx, "effects"));
 
     osc.start(t);
     osc.stop(t + 0.095);
@@ -164,7 +209,7 @@ export const sound = {
     gain.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(getAudioBus(ctx, "effects"));
 
     osc.start(t);
     osc.stop(t + 0.23);
@@ -193,7 +238,7 @@ export const sound = {
 
     osc.connect(filter);
     filter.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(getAudioBus(ctx, "effects"));
 
     osc.start(t);
     osc.stop(t + 0.66);
@@ -216,7 +261,7 @@ export const sound = {
       gain.gain.exponentialRampToValueAtTime(0.001, t + 0.7);
 
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(getAudioBus(ctx, "effects"));
 
       osc.start(t);
       osc.stop(t + 0.75);
@@ -240,7 +285,7 @@ export const sound = {
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
 
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(getAudioBus(ctx, "effects"));
 
       osc.start(now);
       osc.stop(now + 0.42);
@@ -281,7 +326,7 @@ export const sound = {
     master.gain.exponentialRampToValueAtTime(0.0001, now + 1.05);
     filter.connect(master);
     master.connect(panner);
-    panner.connect(ctx.destination);
+    panner.connect(getAudioBus(ctx, "effects"));
 
     [74, 111].forEach((frequency, index) => {
       const osc = ctx.createOscillator();
@@ -311,7 +356,7 @@ export const sound = {
       gain.gain.setValueAtTime(0.16, now);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(getAudioBus(ctx, "effects"));
       osc.start(now);
       osc.stop(now + 0.46);
     });
@@ -334,7 +379,7 @@ export const sound = {
       gain.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
 
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(getAudioBus(ctx, "effects"));
 
       osc.start(t);
       osc.stop(t + 0.45);
@@ -358,7 +403,7 @@ export const sound = {
       gain.gain.exponentialRampToValueAtTime(0.001, t + 0.6);
 
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(getAudioBus(ctx, "effects"));
 
       osc.start(t);
       osc.stop(t + 0.65);
@@ -387,7 +432,7 @@ export const sound = {
 
     osc.connect(filter);
     filter.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(getAudioBus(ctx, "effects"));
 
     osc.start(now);
     osc.stop(now + 1.32);
@@ -409,7 +454,7 @@ export const sound = {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(getAudioBus(ctx, "effects"));
 
     osc.start(now);
     osc.stop(now + 0.32);
@@ -431,7 +476,7 @@ export const sound = {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(getAudioBus(ctx, "effects"));
 
     osc.start(now);
     osc.stop(now + 0.3);
@@ -454,7 +499,7 @@ export const sound = {
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
 
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(getAudioBus(ctx, "effects"));
 
       osc.start(now);
       osc.stop(now + 0.5);
@@ -478,7 +523,7 @@ export const sound = {
       gain.gain.exponentialRampToValueAtTime(0.001, t + 0.7);
 
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(getAudioBus(ctx, "effects"));
 
       osc.start(t);
       osc.stop(t + 0.75);
@@ -508,7 +553,7 @@ export const sound = {
 
       osc.connect(filter);
       filter.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(getAudioBus(ctx, "effects"));
 
       osc.start(now);
       osc.stop(now + 2.25);

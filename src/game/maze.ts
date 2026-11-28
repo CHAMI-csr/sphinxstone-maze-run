@@ -1,5 +1,12 @@
 // Pure maze rules: no React, no three.js. Keeps logic testable.
 export type Cell = 0 | 1; // 0 floor, 1 wall
+export type EnemyKind = "stalker" | "wraith" | "sentinel";
+
+export function enemyKindFor(chamberNumber: number, enemyIndex: number): EnemyKind {
+  if (chamberNumber >= 8 && enemyIndex >= 2) return "sentinel";
+  if (chamberNumber >= 4 && enemyIndex >= 1) return "wraith";
+  return "stalker";
+}
 
 export interface Trap {
   x: number;
@@ -537,9 +544,12 @@ export function stepEnemy(
   playerPos: [number, number],
   gateOpen = false,
   prevPos?: [number, number],
+  kind: EnemyKind = "stalker",
 ): [number, number] {
   const dist = Math.abs(enemyPos[0] - playerPos[0]) + Math.abs(enemyPos[1] - playerPos[1]);
-  const chaseRange = l.chaseRange || 7;
+  const baseChaseRange = l.chaseRange || 7;
+  const chaseRange =
+    kind === "wraith" ? baseChaseRange + 3 : kind === "sentinel" ? 4 : baseChaseRange;
   if (dist <= chaseRange) {
     const path = findPath(l, enemyPos, playerPos, gateOpen);
     if (path && path.length > 0) {

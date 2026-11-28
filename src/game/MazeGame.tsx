@@ -6,12 +6,14 @@ import type { RealtimeChannel } from "@supabase/supabase-js";
 import * as THREE from "three";
 import {
   canMove,
+  enemyKindFor,
   makeLevel,
   stepEnemy,
   repelEnemyPosition,
   computeSpiritGuide,
   toRoman,
   type Level,
+  type EnemyKind,
   type Trap,
 } from "./maze";
 import { supabase } from "@/lib/supabase";
@@ -176,12 +178,116 @@ function createSandstoneTextures(
 type Dir = [number, number];
 
 interface EnemyRuntime {
+  kind: EnemyKind;
   x: number;
   y: number;
+  nextMoveAt: number;
   prevX?: number;
   prevY?: number;
   stunnedUntil: number; // Date.now() ms
   hitCooldownUntil: number; // Date.now() ms
+}
+
+type AchievementId = "first-chamber" | "flawless-chamber" | "swift-clear";
+
+interface ExplorerProgress {
+  relicShards: number;
+  achievements: AchievementId[];
+  clearedChambers: number[];
+}
+
+const ACHIEVEMENTS: {
+  id: AchievementId;
+  icon: string;
+  title: string;
+  description: string;
+  reward: number;
+}[] = [
+  {
+    id: "first-chamber",
+    icon: "𓋹",
+    title: "FIRST STEPS",
+    description: "Escape Chamber I.",
+    reward: 15,
+  },
+  {
+    id: "flawless-chamber",
+    icon: "🛡️",
+    title: "UNTOUCHED",
+    description: "Clear a chamber without losing a heart.",
+    reward: 10,
+  },
+  {
+    id: "swift-clear",
+    icon: "⚡",
+    title: "SWIFT EXPLORER",
+    description: "Clear a chamber within 60% of its time limit.",
+    reward: 10,
+  },
+];
+
+const EMPTY_EXPLORER_PROGRESS: ExplorerProgress = {
+  relicShards: 0,
+  achievements: [],
+  clearedChambers: [],
+};
+
+function loadExplorerProgress(playerName: string): ExplorerProgress {
+  if (typeof window === "undefined" || !playerName.trim()) return EMPTY_EXPLORER_PROGRESS;
+  const key = `tomb_explorer_progress_${playerName.trim().toLowerCase()}`;
+  try {
+    const saved = window.localStorage.getItem(key);
+    if (!saved) return EMPTY_EXPLORER_PROGRESS;
+    const value = JSON.parse(saved) as Partial<ExplorerProgress>;
+    return {
+      relicShards:
+        Number.isFinite(value.relicShards) && (value.relicShards ?? -1) >= 0
+          ? Math.floor(value.relicShards!)
+          : 0,
+      achievements: Array.isArray(value.achievements)
+        ? value.achievements.filter((id): id is AchievementId =>
+            ACHIEVEMENTS.some((achievement) => achievement.id === id),
+          )
+        : [],
+      clearedChambers: Array.isArray(value.clearedChambers)
+        ? value.clearedChambers.filter(
+            (chamber): chamber is number => Number.isInteger(chamber) && chamber > 0,
+          )
+        : [],
+    };
+  } catch {
+    return EMPTY_EXPLORER_PROGRESS;
+  }
+}
+
+function saveExplorerProgress(playerName: string, progress: ExplorerProgress) {
+  if (typeof window === "undefined" || !playerName.trim()) return;
+  const key = `tomb_explorer_progress_${playerName.trim().toLowerCase()}`;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(progress));
+  } catch {
+    // Rewards still appear for the current chamber if local storage is unavailable.
+  }
+}
+
+function loadVolumeSetting(key: string, fallback: number): number {
+  if (typeof window === "undefined") return fallback;
+  try {
+    const saved = window.localStorage.getItem(key);
+    if (saved === null) return fallback;
+    const value = Number(saved);
+    return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveVolumeSetting(key: string, value: number) {
+  try {
+    window.localStorage.setItem(key, String(value));
+  } catch {
+    // The sound preference still applies for this session if storage is unavailable.
+  }
 }
 
 interface GameState {
@@ -1116,74 +1222,93 @@ const Scene = memo(function Scene({
       ))}
 
       {/* Anubis Shadow Specters (Supports Multiple Enemies on Higher Levels) */}
-      {level.enemies.map(([ex, ey], idx) => (
-        <group
-          key={`enemy-${level.chamberNumber}-${idx}`}
-          ref={(gr) => {
-            enemyMeshes.current[idx] = gr;
-          }}
-          position={[ex, 0.58, ey]}
-        >
-          {/* Shadow Cloaked Body */}
-          <mesh position={[0, -0.05, 0]}>
-            <coneGeometry args={[0.24, 0.9, 12]} />
-            <meshStandardMaterial
-              color="#0b0608"
-              roughness={0.85}
-              metalness={0.2}
-              emissive="#1c0208"
-              emissiveIntensity={0.6}
-            />
-          </mesh>
-          {/* Jackal Head */}
-          <mesh position={[0, 0.36, 0.02]}>
-            <boxGeometry args={[0.18, 0.2, 0.2]} />
-            <meshStandardMaterial color="#12090d" roughness={0.7} metalness={0.3} />
-          </mesh>
-          {/* Jackal Snout */}
-          <mesh position={[0, 0.32, 0.16]}>
-            <boxGeometry args={[0.1, 0.1, 0.16]} />
-            <meshStandardMaterial color="#170b10" roughness={0.7} />
-          </mesh>
-          {/* Tall Pointed Jackal Ears */}
-          <mesh position={[0.065, 0.54, 0]} rotation={[0, 0, -0.08]}>
-            <coneGeometry args={[0.035, 0.22, 4]} />
-            <meshStandardMaterial color="#1a0d12" roughness={0.6} />
-          </mesh>
-          <mesh position={[-0.065, 0.54, 0]} rotation={[0, 0, 0.08]}>
-            <coneGeometry args={[0.035, 0.22, 4]} />
-            <meshStandardMaterial color="#1a0d12" roughness={0.6} />
-          </mesh>
-          {/* Golden Anubis Collar */}
-          <mesh position={[0, 0.22, 0]} rotation-x={Math.PI / 2}>
-            <torusGeometry args={[0.14, 0.022, 8, 16]} />
-            <meshStandardMaterial {...goldMat} />
-          </mesh>
-          {/* Glowing Crimson Eyes */}
-          <mesh position={[0.048, 0.38, 0.13]}>
-            <sphereGeometry args={[0.024, 8, 8]} />
-            <meshStandardMaterial color="#ff1744" emissive="#ff002b" emissiveIntensity={3} />
-          </mesh>
-          <mesh position={[-0.048, 0.38, 0.13]}>
-            <sphereGeometry args={[0.024, 8, 8]} />
-            <meshStandardMaterial color="#ff1744" emissive="#ff002b" emissiveIntensity={3} />
-          </mesh>
-          {/* Stun Halo when blinded */}
-          <mesh
-            ref={(el) => {
-              enemyStunRings.current[idx] = el;
+      {level.enemies.map(([ex, ey], idx) => {
+        const kind = enemyKindFor(level.chamberNumber, idx);
+        const isWraith = kind === "wraith";
+        const isSentinel = kind === "sentinel";
+        const bodyColor = isWraith ? "#10272b" : isSentinel ? "#21100c" : "#0b0608";
+        const auraColor = isWraith ? "#00e5d4" : isSentinel ? "#ff8a32" : "#ff1744";
+        return (
+          <group
+            key={`enemy-${level.chamberNumber}-${idx}`}
+            ref={(gr) => {
+              enemyMeshes.current[idx] = gr;
             }}
-            position={[0, 0.65, 0]}
-            rotation-x={Math.PI / 2}
-            visible={false}
+            position={[ex, 0.58, ey]}
+            scale={isSentinel ? 1.15 : isWraith ? 0.92 : 1}
           >
-            <torusGeometry args={[0.22, 0.02, 8, 20]} />
-            <meshStandardMaterial color="#fff59d" emissive="#ffd600" emissiveIntensity={2.5} />
-          </mesh>
-          {/* Eerie Red Aura Light */}
-          <pointLight intensity={1.6} distance={3.4} decay={2} color="#ff1744" />
-        </group>
-      ))}
+            {/* Shadow Cloaked Body */}
+            <mesh position={[0, -0.05, 0]}>
+              <coneGeometry args={[0.24, 0.9, 12]} />
+              <meshStandardMaterial
+                color={bodyColor}
+                roughness={0.85}
+                metalness={isWraith ? 0.05 : 0.2}
+                emissive={isWraith ? "#00605b" : isSentinel ? "#411208" : "#1c0208"}
+                emissiveIntensity={isWraith ? 1.2 : isSentinel ? 0.9 : 0.6}
+                transparent={isWraith}
+                opacity={isWraith ? 0.78 : 1}
+              />
+            </mesh>
+            {/* Jackal Head */}
+            <mesh position={[0, 0.36, 0.02]}>
+              <boxGeometry args={[0.18, 0.2, 0.2]} />
+              <meshStandardMaterial color="#12090d" roughness={0.7} metalness={0.3} />
+            </mesh>
+            {/* Jackal Snout */}
+            <mesh position={[0, 0.32, 0.16]}>
+              <boxGeometry args={[0.1, 0.1, 0.16]} />
+              <meshStandardMaterial color="#170b10" roughness={0.7} />
+            </mesh>
+            {/* Tall Pointed Jackal Ears */}
+            <mesh position={[0.065, 0.54, 0]} rotation={[0, 0, -0.08]}>
+              <coneGeometry args={[0.035, 0.22, 4]} />
+              <meshStandardMaterial color="#1a0d12" roughness={0.6} />
+            </mesh>
+            <mesh position={[-0.065, 0.54, 0]} rotation={[0, 0, 0.08]}>
+              <coneGeometry args={[0.035, 0.22, 4]} />
+              <meshStandardMaterial color="#1a0d12" roughness={0.6} />
+            </mesh>
+            {/* Golden Anubis Collar */}
+            <mesh position={[0, 0.22, 0]} rotation-x={Math.PI / 2}>
+              <torusGeometry args={[0.14, 0.022, 8, 16]} />
+              <meshStandardMaterial
+                {...goldMat}
+                color={isWraith ? "#4ee8d1" : isSentinel ? "#d77b31" : goldMat.color}
+                emissive={isWraith ? "#007a72" : isSentinel ? "#7a2508" : goldMat.emissive}
+              />
+            </mesh>
+            {/* Glowing Crimson Eyes */}
+            <mesh position={[0.048, 0.38, 0.13]}>
+              <sphereGeometry args={[0.024, 8, 8]} />
+              <meshStandardMaterial color={auraColor} emissive={auraColor} emissiveIntensity={3} />
+            </mesh>
+            <mesh position={[-0.048, 0.38, 0.13]}>
+              <sphereGeometry args={[0.024, 8, 8]} />
+              <meshStandardMaterial color={auraColor} emissive={auraColor} emissiveIntensity={3} />
+            </mesh>
+            {/* Stun Halo when blinded */}
+            <mesh
+              ref={(el) => {
+                enemyStunRings.current[idx] = el;
+              }}
+              position={[0, 0.65, 0]}
+              rotation-x={Math.PI / 2}
+              visible={false}
+            >
+              <torusGeometry args={[0.22, 0.02, 8, 20]} />
+              <meshStandardMaterial color="#fff59d" emissive="#ffd600" emissiveIntensity={2.5} />
+            </mesh>
+            {/* Eerie Red Aura Light */}
+            <pointLight
+              intensity={isWraith ? 2 : isSentinel ? 1.2 : 1.6}
+              distance={isWraith ? 4.2 : 3.4}
+              decay={2}
+              color={auraColor}
+            />
+          </group>
+        );
+      })}
 
       {/* Sacred Ankhs */}
       {level.ankhs.map(([x, y], i) => (
@@ -1672,9 +1797,11 @@ const KEYS: Record<string, Dir> = {
 };
 
 function makeInitialEnemies(level: Level): EnemyRuntime[] {
-  return level.enemies.map(([x, y]) => ({
+  return level.enemies.map(([x, y], index) => ({
+    kind: enemyKindFor(level.chamberNumber, index),
     x,
     y,
+    nextMoveAt: 0,
     stunnedUntil: 0,
     hitCooldownUntil: 0,
   }));
@@ -1782,6 +1909,24 @@ export function MazeGame() {
   const [started, setStarted] = useState(false);
   const [compassIdx, setCompassIdx] = useState(2);
   const [muted, setMuted] = useState(() => sound.isMuted());
+  const [paused, setPaused] = useState(false);
+  const [effectsVolume, setEffectsVolume] = useState(() =>
+    loadVolumeSetting("tomb_effects_volume", sound.getEffectsVolume()),
+  );
+  const [ambienceVolume, setAmbienceVolume] = useState(() =>
+    loadVolumeSetting("tomb_ambience_volume", sound.getAmbienceVolume()),
+  );
+  const [explorerProgress, setExplorerProgress] =
+    useState<ExplorerProgress>(EMPTY_EXPLORER_PROGRESS);
+  const [chamberReward, setChamberReward] = useState<{
+    shards: number;
+    totalShards: number;
+    unlocked: AchievementId[];
+  } | null>(null);
+  const [showAchievements, setShowAchievements] = useState(false);
+  const chamberElapsedSecondsRef = useRef(0);
+  const damageTakenThisChamberRef = useRef(false);
+  const pauseStartedAtRef = useRef<number | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [allowTryAgain, setAllowTryAgain] = useState(false);
   const gameRootRef = useRef<HTMLDivElement>(null);
@@ -1793,18 +1938,37 @@ export function MazeGame() {
   const [showTournament, setShowTournament] = useState(false);
 
   const isPlayingRef = useRef(false);
+  const isRunActiveRef = useRef(false);
+  const pauseToggleRef = useRef<() => void>(() => {});
+  const canTogglePauseRef = useRef(false);
+  canTogglePauseRef.current = started && !gameOver && !wonChamber && !showTournament;
   useEffect(() => {
-    isPlayingRef.current = started && !wonChamber && !gameOver && !showTournament;
+    isPlayingRef.current = started && !paused && !wonChamber && !gameOver && !showTournament;
+  }, [started, paused, wonChamber, gameOver, showTournament]);
+  useEffect(() => {
+    isRunActiveRef.current = started && !wonChamber && !gameOver && !showTournament;
   }, [started, wonChamber, gameOver, showTournament]);
 
   useEffect(() => {
-    if (!started || wonChamber || gameOver || showTournament) {
+    if (!started || paused || wonChamber || gameOver || showTournament) {
       sound.stopHeartbeat();
       return;
     }
     sound.startHeartbeat();
     return () => sound.stopHeartbeat();
-  }, [started, wonChamber, gameOver, showTournament]);
+  }, [started, paused, wonChamber, gameOver, showTournament]);
+
+  useEffect(() => {
+    sound.setEffectsVolume(effectsVolume);
+  }, [effectsVolume]);
+
+  useEffect(() => {
+    sound.setAmbienceVolume(ambienceVolume);
+  }, [ambienceVolume]);
+
+  useEffect(() => {
+    sound.setPaused(paused);
+  }, [paused]);
 
   useEffect(() => {
     if (!gameOver || allowTryAgain || showTournament) {
@@ -1894,6 +2058,7 @@ export function MazeGame() {
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
       if (guideTimerRef.current) clearTimeout(guideTimerRef.current);
       sound.stopAmbience();
+      sound.setPaused(false);
     };
   }, []);
 
@@ -1915,7 +2080,7 @@ export function MazeGame() {
       if (status !== "SUBSCRIBED") return;
       if (timer) clearInterval(timer);
       timer = setInterval(() => {
-        if (!isPlayingRef.current) return;
+        if (!isRunActiveRef.current) return;
         const current = game.current;
         const state: LivePlayerState = {
           sessionId: liveSessionId.current,
@@ -1965,6 +2130,47 @@ export function MazeGame() {
     sound.setMuted(next);
     setMuted(next);
     if (!next && started) sound.startAmbience();
+  };
+
+  const togglePause = () => {
+    const nextPaused = !paused;
+    if (nextPaused) setShowAchievements(false);
+    input.current.move = null;
+    input.current.turns = 0;
+    input.current.jump = false;
+    if (nextPaused) {
+      pauseStartedAtRef.current = Date.now();
+    } else if (pauseStartedAtRef.current !== null) {
+      const pausedAt = pauseStartedAtRef.current;
+      const pausedDuration = Date.now() - pausedAt;
+      const shiftDeadline = (deadline: number) =>
+        deadline > pausedAt ? deadline + pausedDuration : deadline;
+      playerInvulnUntilRef.current = shiftDeadline(playerInvulnUntilRef.current);
+      cameraShakeUntilRef.current = shiftDeadline(cameraShakeUntilRef.current);
+      for (const enemy of game.current.enemies) {
+        enemy.stunnedUntil = shiftDeadline(enemy.stunnedUntil);
+        enemy.hitCooldownUntil = shiftDeadline(enemy.hitCooldownUntil);
+        enemy.nextMoveAt = shiftDeadline(enemy.nextMoveAt);
+      }
+      pauseStartedAtRef.current = null;
+    }
+    sound.setPaused(nextPaused);
+    setPaused(nextPaused);
+  };
+  pauseToggleRef.current = togglePause;
+
+  const changeEffectsVolume = (value: number) => {
+    const nextVolume = Math.max(0, Math.min(1, value));
+    setEffectsVolume(nextVolume);
+    sound.setEffectsVolume(nextVolume);
+    saveVolumeSetting("tomb_effects_volume", nextVolume);
+  };
+
+  const changeAmbienceVolume = (value: number) => {
+    const nextVolume = Math.max(0, Math.min(1, value));
+    setAmbienceVolume(nextVolume);
+    sound.setAmbienceVolume(nextVolume);
+    saveVolumeSetting("tomb_ambience_volume", nextVolume);
   };
 
   const flashDamage = useCallback(() => {
@@ -2068,6 +2274,13 @@ export function MazeGame() {
   // Stable single-registration keyboard listener (prevents key-drop freezes on oil tick)
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
+      if (e.code === "Escape") {
+        if (canTogglePauseRef.current) {
+          e.preventDefault();
+          pauseToggleRef.current();
+        }
+        return;
+      }
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (!isPlayingRef.current) return;
       if (e.code === "Space") {
@@ -2113,9 +2326,10 @@ export function MazeGame() {
 
   // 1-second Game Clock (Timer, Torch Oil, Flash Cooldown, Heart Timer) — independent from enemy speed!
   useEffect(() => {
-    if (!started || wonChamber || gameOver || showTournament) return;
+    if (!started || paused || wonChamber || gameOver || showTournament) return;
 
     const clockTimer = setInterval(() => {
+      chamberElapsedSecondsRef.current += 1;
       setTotalSeconds((t) => t + 1);
       setTotalSteps(moves.current);
       setCompassIdx(((game.current.facing % 4) + 4) % 4);
@@ -2150,6 +2364,7 @@ export function MazeGame() {
     return () => clearInterval(clockTimer);
   }, [
     started,
+    paused,
     wonChamber,
     gameOver,
     showTournament,
@@ -2161,62 +2376,75 @@ export function MazeGame() {
 
   // Separate Anubis Shadow AI Step Interval (does NOT reset when stunned!)
   useEffect(() => {
-    if (!started || wonChamber || gameOver || showTournament || adminSettings.enemyDisabled) return;
+    if (
+      !started ||
+      paused ||
+      wonChamber ||
+      gameOver ||
+      showTournament ||
+      adminSettings.enemyDisabled
+    )
+      return;
 
-    const enemyTimer = setInterval(
-      () => {
-        const nowMs = Date.now();
-        let minDist = Infinity;
-        let closestEnemy: EnemyRuntime | null = null;
+    const enemyTimer = setInterval(() => {
+      const nowMs = Date.now();
+      let minDist = Infinity;
+      let closestEnemy: EnemyRuntime | null = null;
 
-        for (const enemy of game.current.enemies) {
-          const dist = Math.hypot(game.current.x - enemy.x, game.current.y - enemy.y);
-          if (dist < minDist) {
-            minDist = dist;
-            closestEnemy = enemy;
-          }
-
-          if (nowMs > enemy.stunnedUntil) {
-            const prev: [number, number] | undefined =
-              enemy.prevX !== undefined && enemy.prevY !== undefined
-                ? [enemy.prevX, enemy.prevY]
-                : undefined;
-            const [nx, ny] = stepEnemy(
-              level,
-              [enemy.x, enemy.y],
-              [game.current.x, game.current.y],
-              game.current.hasKey && game.current.collected.size === level.ankhs.length,
-              prev,
-            );
-            enemy.prevX = enemy.x;
-            enemy.prevY = enemy.y;
-            enemy.x = nx;
-            enemy.y = ny;
-          }
+      for (const enemy of game.current.enemies) {
+        const dist = Math.hypot(game.current.x - enemy.x, game.current.y - enemy.y);
+        if (dist < minDist) {
+          minDist = dist;
+          closestEnemy = enemy;
         }
 
-        const closeness = Number.isFinite(minDist)
-          ? Math.max(0, Math.min(1, (8 - minDist) / 6.5))
-          : 0;
-        sound.setHeartbeatIntensity(0.16 + closeness * 0.84);
-
-        const ghostIsNear = minDist <= 4.5;
-        setNearShadow(ghostIsNear);
-        if (ghostIsNear && !wasGhostNearRef.current && closestEnemy) {
-          const facingIndex = ((game.current.facing % 4) + 4) % 4;
-          const right = FACING[(facingIndex + 1) % 4]!;
-          const dx = closestEnemy.x - game.current.x;
-          const dy = closestEnemy.y - game.current.y;
-          const pan = (dx * right[0] + dy * right[1]) / Math.max(1, minDist);
-          sound.ghostWhisper(pan);
+        if (nowMs <= enemy.stunnedUntil) {
+          enemy.nextMoveAt = Math.max(enemy.nextMoveAt, enemy.stunnedUntil);
+          continue;
         }
-        wasGhostNearRef.current = ghostIsNear;
-      },
-      Math.max(350, Math.round((adminSettings.enemySpeedSeconds || 1.0) * 1000)),
-    );
+        if (nowMs < enemy.nextMoveAt) continue;
+
+        const prev: [number, number] | undefined =
+          enemy.prevX !== undefined && enemy.prevY !== undefined
+            ? [enemy.prevX, enemy.prevY]
+            : undefined;
+        const [nx, ny] = stepEnemy(
+          level,
+          [enemy.x, enemy.y],
+          [game.current.x, game.current.y],
+          game.current.hasKey && game.current.collected.size === level.ankhs.length,
+          prev,
+          enemy.kind,
+        );
+        enemy.prevX = enemy.x;
+        enemy.prevY = enemy.y;
+        enemy.x = nx;
+        enemy.y = ny;
+        const speed = enemy.kind === "wraith" ? 0.62 : enemy.kind === "sentinel" ? 1.55 : 1;
+        enemy.nextMoveAt =
+          nowMs + Math.max(300, Math.round((adminSettings.enemySpeedSeconds || 1) * 1000 * speed));
+      }
+
+      const closeness = Number.isFinite(minDist)
+        ? Math.max(0, Math.min(1, (8 - minDist) / 6.5))
+        : 0;
+      sound.setHeartbeatIntensity(0.16 + closeness * 0.84);
+
+      const ghostIsNear = minDist <= 4.5;
+      setNearShadow(ghostIsNear);
+      if (ghostIsNear && !wasGhostNearRef.current && closestEnemy) {
+        const facingIndex = ((game.current.facing % 4) + 4) % 4;
+        const right = FACING[(facingIndex + 1) % 4]!;
+        const dx = closestEnemy.x - game.current.x;
+        const dy = closestEnemy.y - game.current.y;
+        const pan = (dx * right[0] + dy * right[1]) / Math.max(1, minDist);
+        sound.ghostWhisper(pan);
+      }
+      wasGhostNearRef.current = ghostIsNear;
+    }, 200);
 
     return () => clearInterval(enemyTimer);
-  }, [started, wonChamber, gameOver, showTournament, level, adminSettings]);
+  }, [started, paused, wonChamber, gameOver, showTournament, level, adminSettings]);
 
   const submitScore = useMutation<
     { improved: boolean },
@@ -2306,6 +2534,7 @@ export function MazeGame() {
       const dmg = source === "enemy" ? 1 : (adminSettings.trapDamage ?? 1);
       if (dmg <= 0) return;
 
+      damageTakenThisChamberRef.current = true;
       if (source !== "enemy") {
         sound.trapHit();
       } else {
@@ -2356,6 +2585,9 @@ export function MazeGame() {
       enemies: makeInitialEnemies(nextL),
     };
     input.current = { move: null, turns: 0, jump: false };
+    chamberElapsedSecondsRef.current = 0;
+    damageTakenThisChamberRef.current = false;
+    setChamberReward(null);
     playerInvulnUntilRef.current = 0;
     setN(nextN);
     setCompassIdx(2);
@@ -2393,6 +2625,9 @@ export function MazeGame() {
       enemies: makeInitialEnemies(firstL),
     };
     input.current = { move: null, turns: 0, jump: false };
+    chamberElapsedSecondsRef.current = 0;
+    damageTakenThisChamberRef.current = false;
+    setChamberReward(null);
     playerInvulnUntilRef.current = 0;
     const resetHearts = adminSettings.godMode ? 99 : adminSettings.initialHearts || 3;
     heartsRef.current = resetHearts;
@@ -2420,6 +2655,8 @@ export function MazeGame() {
 
   const startNewPlayer = () => {
     retryRunRef.current = false;
+    setExplorerProgress(EMPTY_EXPLORER_PROGRESS);
+    setChamberReward(null);
     guideUsesRef.current = 0;
     setGuideUses(0);
     const startChamberIndex = adminSettings.startChamber ?? 0;
@@ -2557,6 +2794,40 @@ export function MazeGame() {
   }, [gotAnkhs, hasKey, level.ankhs.length, showBannerMessage]);
   const handleWin = useCallback(() => {
     const newlyConquered = n + 1;
+    const previousProgress = loadExplorerProgress(name);
+    const firstClear = !previousProgress.clearedChambers.includes(newlyConquered);
+    const achievementAttempts: AchievementId[] = [];
+    if (newlyConquered === 1) achievementAttempts.push("first-chamber");
+    if (!adminSettings.godMode && !damageTakenThisChamberRef.current) {
+      achievementAttempts.push("flawless-chamber");
+    }
+    const configuredFactor = adminSettings.chamberTimeFactor || 1;
+    const effectiveTimeLimit =
+      configuredFactor >= 500 ? level.estimatedSeconds : level.estimatedSeconds * configuredFactor;
+    if (chamberElapsedSecondsRef.current <= effectiveTimeLimit * 0.6) {
+      achievementAttempts.push("swift-clear");
+    }
+
+    const unlocked = achievementAttempts.filter(
+      (id) => !previousProgress.achievements.includes(id),
+    );
+    const shards =
+      (firstClear ? 5 : 0) +
+      unlocked.reduce(
+        (total, id) =>
+          total + (ACHIEVEMENTS.find((achievement) => achievement.id === id)?.reward ?? 0),
+        0,
+      );
+    const nextProgress: ExplorerProgress = {
+      relicShards: previousProgress.relicShards + shards,
+      achievements: [...previousProgress.achievements, ...unlocked],
+      clearedChambers: firstClear
+        ? [...previousProgress.clearedChambers, newlyConquered]
+        : previousProgress.clearedChambers,
+    };
+    saveExplorerProgress(name, nextProgress);
+    setExplorerProgress(nextProgress);
+    setChamberReward({ shards, totalShards: nextProgress.relicShards, unlocked });
     input.current.move = null;
     setWonChamber(true);
     submitScoreMutate({
@@ -2565,7 +2836,14 @@ export function MazeGame() {
       stepCount: moves.current,
       retryExisting: retryRunRef.current,
     });
-  }, [n, submitScoreMutate]);
+  }, [
+    n,
+    name,
+    adminSettings.godMode,
+    adminSettings.chamberTimeFactor,
+    level.estimatedSeconds,
+    submitScoreMutate,
+  ]);
 
   const handleStartGame = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2594,6 +2872,10 @@ export function MazeGame() {
       setCheckingName(false);
     }
     localStorage.setItem("pharaoh_name", cleanName);
+    setExplorerProgress(loadExplorerProgress(cleanName));
+    chamberElapsedSecondsRef.current = 0;
+    damageTakenThisChamberRef.current = false;
+    setChamberReward(null);
     setHasEnteredName(true);
     setStarted(true);
     sound.startAmbience();
@@ -2631,6 +2913,7 @@ export function MazeGame() {
     >
       {/* 3D First Person Viewport */}
       <Canvas
+        frameloop={paused ? "never" : "always"}
         shadows
         camera={{ position: [1, 0.68, 1], fov: 72 }}
         dpr={[1, 2]}
@@ -2827,16 +3110,18 @@ export function MazeGame() {
                 📺 Live Board
               </a>
             )}
-            <button
-              style={{ ...btn, fontSize: 12, padding: "7px 10px" }}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                toggleMute();
-              }}
-              title="Mute / Unmute Sound"
-            >
-              {muted ? "🔇" : "🔊"}
-            </button>
+            {!wonChamber && !showTournament && (
+              <button
+                style={{ ...btn, fontSize: 12, padding: "7px 10px" }}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  togglePause();
+                }}
+                title={paused ? "Resume game" : "Pause game"}
+              >
+                {paused ? "▶ Resume" : "⏸ Pause"}
+              </button>
+            )}
             <button
               style={{ ...btn, fontSize: 12, padding: "7px 10px" }}
               onClick={(e) => {
@@ -2846,23 +3131,6 @@ export function MazeGame() {
               title="Toggle Fullscreen"
             >
               {isFullscreen ? "🗗" : "⛶"}
-            </button>
-            <button
-              style={{
-                ...btn,
-                fontSize: 12,
-                padding: "7px 11px",
-                borderColor: "#ff5252",
-                color: "#ff8a80",
-                background: "rgba(90,15,15,0.8)",
-              }}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                triggerExitGameOver();
-              }}
-              title="Exit current expedition (Game Over)"
-            >
-              🚪 Exit
             </button>
           </div>
 
@@ -3431,6 +3699,40 @@ export function MazeGame() {
             <p style={{ opacity: 0.85, lineHeight: 1.5 }}>
               {level.chamberName} conquered! Total time: {fmtTotal} · {moves.current} steps.
             </p>
+            {chamberReward && (
+              <div
+                style={{
+                  padding: 14,
+                  margin: "16px 0 4px",
+                  border: "1px solid rgba(242,193,78,0.45)",
+                  background: "rgba(12,6,3,0.7)",
+                  textAlign: "left",
+                }}
+              >
+                <div style={{ color: gold, fontWeight: "bold" }}>
+                  🏺 CHAMBER REWARD ·{" "}
+                  {chamberReward.shards > 0
+                    ? `+${chamberReward.shards} RELIC SHARDS`
+                    : "ALREADY CLAIMED"}
+                </div>
+                <div style={{ fontSize: 12, opacity: 0.8, marginTop: 4 }}>
+                  Total: {chamberReward.totalShards} shards
+                </div>
+                {chamberReward.unlocked.length > 0 && (
+                  <div style={{ marginTop: 10, display: "grid", gap: 6 }}>
+                    {chamberReward.unlocked.map((id) => {
+                      const achievement = ACHIEVEMENTS.find((item) => item.id === id)!;
+                      return (
+                        <div key={id} style={{ color: "#81c784", fontSize: 13 }}>
+                          {achievement.icon} BADGE UNLOCKED: {achievement.title} (+
+                          {achievement.reward} shards)
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
             <button
               onClick={advanceToNextChamber}
@@ -3449,6 +3751,172 @@ export function MazeGame() {
             >
               DESCEND TO CHAMBER {toRoman(level.chamberNumber + 1)} ➔
             </button>
+          </div>
+        </div>
+      )}
+
+      {started && paused && !gameOver && !wonChamber && !showTournament && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pause-menu-title"
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 65,
+            display: "grid",
+            placeItems: "center",
+            padding: 16,
+            background: "rgba(8,4,2,0.78)",
+            backdropFilter: "blur(4px)",
+          }}
+        >
+          <div
+            style={{
+              width: "min(420px, 92vw)",
+              padding: "28px 24px",
+              textAlign: "center",
+              border: `2px solid ${gold}`,
+              background: "rgba(35,18,8,0.98)",
+              boxShadow: "0 8px 32px rgba(0,0,0,0.8)",
+            }}
+          >
+            <div style={{ fontSize: 34, color: gold }}>⏸</div>
+            <h2 id="pause-menu-title" style={{ color: gold, letterSpacing: 3, margin: "8px 0" }}>
+              GAME PAUSED
+            </h2>
+            <p style={{ margin: "0 0 22px", opacity: 0.8, fontSize: 13 }}>
+              The chamber timer and Anubis Shadows are stopped.
+            </p>
+
+            <div style={{ display: "grid", gap: 10, marginBottom: 18 }}>
+              <label
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr auto",
+                  alignItems: "center",
+                  gap: "8px 14px",
+                  textAlign: "left",
+                  padding: 12,
+                  border: "1px solid rgba(242,193,78,0.35)",
+                  background: "rgba(12,6,3,0.7)",
+                }}
+              >
+                <span style={{ fontSize: 12, fontWeight: "bold", color: "#f6e3b4" }}>
+                  💓 HEARTBEAT, GHOST & GAME SFX
+                </span>
+                <strong style={{ color: gold }}>{Math.round(effectsVolume * 100)}%</strong>
+                <input
+                  aria-label="Game sound effects volume"
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.05"
+                  value={effectsVolume}
+                  onChange={(event) => changeEffectsVolume(Number(event.target.value))}
+                  style={{
+                    gridColumn: "1 / -1",
+                    width: "100%",
+                    accentColor: gold,
+                    cursor: "pointer",
+                  }}
+                />
+              </label>
+              <label
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr auto",
+                  alignItems: "center",
+                  gap: "8px 14px",
+                  textAlign: "left",
+                  padding: 12,
+                  border: "1px solid rgba(242,193,78,0.35)",
+                  background: "rgba(12,6,3,0.7)",
+                }}
+              >
+                <span style={{ fontSize: 12, fontWeight: "bold", color: "#f6e3b4" }}>
+                  🏺 TOMB AMBIENCE
+                </span>
+                <strong style={{ color: gold }}>{Math.round(ambienceVolume * 100)}%</strong>
+                <input
+                  aria-label="Tomb ambience volume"
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.05"
+                  value={ambienceVolume}
+                  onChange={(event) => changeAmbienceVolume(Number(event.target.value))}
+                  style={{
+                    gridColumn: "1 / -1",
+                    width: "100%",
+                    accentColor: gold,
+                    cursor: "pointer",
+                  }}
+                />
+              </label>
+            </div>
+
+            <div style={{ display: "grid", gap: 10 }}>
+              <button onClick={toggleMute} style={btn} aria-pressed={muted}>
+                {muted ? "🔇 UNMUTE SOUND" : "🔊 MUTE SOUND"}
+              </button>
+              <button onClick={() => setShowAchievements((shown) => !shown)} style={btn}>
+                {showAchievements ? "🏅 HIDE ACHIEVEMENTS" : "🏅 MY ACHIEVEMENTS"}
+              </button>
+              {showAchievements && (
+                <div
+                  style={{
+                    maxHeight: 220,
+                    overflowY: "auto",
+                    padding: 12,
+                    border: "1px solid rgba(242,193,78,0.35)",
+                    background: "rgba(12,6,3,0.7)",
+                    textAlign: "left",
+                  }}
+                >
+                  <div style={{ color: gold, fontWeight: "bold", marginBottom: 8 }}>
+                    RELIC SHARDS: {explorerProgress.relicShards} · BADGES:{" "}
+                    {explorerProgress.achievements.length}/{ACHIEVEMENTS.length}
+                  </div>
+                  {ACHIEVEMENTS.map((achievement) => {
+                    const unlocked = explorerProgress.achievements.includes(achievement.id);
+                    return (
+                      <div
+                        key={achievement.id}
+                        style={{
+                          padding: "7px 0",
+                          borderTop: "1px solid rgba(242,193,78,0.16)",
+                          color: unlocked ? "#81c784" : "#a99778",
+                          fontSize: 12,
+                        }}
+                      >
+                        <strong>
+                          {unlocked ? achievement.icon : "🔒"} {achievement.title}
+                        </strong>
+                        <div>{achievement.description}</div>
+                        <div>Reward: {achievement.reward} shards</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <button
+                onClick={togglePause}
+                style={{ ...btn, background: gold, color: "#2a1606", padding: "13px 20px" }}
+              >
+                ▶ RESUME EXPEDITION
+              </button>
+              <button
+                onClick={() => {
+                  sound.setPaused(false);
+                  setPaused(false);
+                  triggerExitGameOver();
+                }}
+                style={{ ...btn, borderColor: "#ff5252", color: "#ff8a80" }}
+              >
+                🚪 EXIT EXPEDITION
+              </button>
+            </div>
           </div>
         </div>
       )}

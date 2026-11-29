@@ -19,7 +19,7 @@ import {
 import { supabase } from "@/lib/supabase";
 import { sound } from "./audio";
 import { getGameSettings } from "./settings";
-import { checkLeaderboardUsername, submitPlayerScore } from "@/lib/leaderboard-submit.functions";
+import { submitPlayerScore } from "@/lib/leaderboard-submit.functions";
 
 const MOVE_SPEED = 12;
 const TURN_SPEED = 10;
@@ -2860,13 +2860,23 @@ export function MazeGame() {
     setCheckingName(true);
     setNameError("");
     try {
-      const { available } = await checkLeaderboardUsername({ data: { playerName: cleanName } });
-      if (!available) {
+      // The public leaderboard already uses this browser Supabase connection.
+      // Check name availability through the same readable table so starting a run
+      // does not depend on a separate server-only credential just for this query.
+      const { data: existingPlayer, error: usernameCheckError } = await supabase
+        .from("leaderboard")
+        .select("id")
+        .eq("player_name", cleanName)
+        .limit(1)
+        .maybeSingle();
+      if (usernameCheckError) throw usernameCheckError;
+      if (existingPlayer) {
         setNameError("Username already used. Choose another name or use Try Again.");
         return;
       }
-    } catch {
-      setNameError("Username could not be checked. Please try again.");
+    } catch (error) {
+      console.error("Failed to check leaderboard username", error);
+      setNameError("Could not reach the leaderboard. Check your connection and try again.");
       return;
     } finally {
       setCheckingName(false);

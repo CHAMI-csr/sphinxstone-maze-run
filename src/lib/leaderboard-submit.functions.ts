@@ -22,7 +22,7 @@ function isBetterScore(candidate: Score, existing: Pick<Score, "chamber" | "seco
 export const submitPlayerScore = createServerFn({ method: "POST" })
   .inputValidator((data: unknown) => SubmitScoreSchema.parse(data))
   .handler(async ({ data }) => {
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { supabaseAdmin } = await import("@/lib/supabase-admin.server");
     const db = supabaseAdmin;
     const score = {
       player_name: data.playerName,
@@ -87,7 +87,7 @@ export const submitPlayerScore = createServerFn({ method: "POST" })
 export const checkLeaderboardUsername = createServerFn({ method: "POST" })
   .inputValidator((data: unknown) => UsernameSchema.parse(data))
   .handler(async ({ data }) => {
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { supabaseAdmin } = await import("@/lib/supabase-admin.server");
     const { data: existing, error } = await supabaseAdmin
       .from("leaderboard")
       .select("id")

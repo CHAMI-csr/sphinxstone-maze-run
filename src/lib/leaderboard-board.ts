@@ -22,17 +22,34 @@ export interface ReadResult {
   error: { message: string } | null;
 }
 
+export interface ServerReadResult {
+  ok: boolean;
+  rows?: LeaderboardBoardRow[];
+  error?: string;
+  /** Set when the server read could not even be attempted (e.g. missing secret key). */
+  unavailable?: boolean;
+}
+
 export interface BoardDeps {
   readRanked: () => Promise<ReadResult>;
   readFeed: () => Promise<ReadResult>;
-  readServer: () => Promise<{ ok: boolean; rows: LeaderboardBoardRow[]; error?: string }>;
+  readServer: () => Promise<ServerReadResult>;
 }
+
+/** Human-readable reason the board is empty, shown instead of a silent "0 players". */
+export type BoardDiagnostic = "public-error" | "server-unavailable" | "empty" | null;
 
 export interface BoardData {
   ranked: LeaderboardBoardRow[];
   feed: LeaderboardBoardRow[];
   /** True when the public (browser) read failed and the server key was used. */
   usedServerFallback: boolean;
+  /** Why the board has no rows, when it has none. */
+  diagnostic: BoardDiagnostic;
+  /** Error text from the public read, when it failed. */
+  publicError: string | null;
+  /** Error text from the server read, when it failed or was unavailable. */
+  serverError: string | null;
 }
 
 export function normalizeBoardRows(rows: LeaderboardBoardRow[] | null | undefined) {
@@ -64,33 +81,62 @@ export function sortFeed(rows: LeaderboardBoardRow[]) {
 export async function loadBoard(deps: BoardDeps): Promise<BoardData> {
   const [rankedRes, feedRes] = await Promise.all([deps.readRanked(), deps.readFeed()]);
 
-  const publicReadFailed = Boolean(rankedRes.error || feedRes.error);
-  let rankedRows = rankedRes.data;
-  let feedRows = feedRes.data;
+  const publicError =
+    rankedRes.error?.message ??
+    feedRes.error?.message ??
+    (rankedRes.error || feedRes.error ? "Unknown read error" : null);
+  const publicMissing = rankedRes.data == null || feedRes.data == null;
+  let serverError: string | null = null;
   let usedServerFallback = false;
 
-  if (publicReadFailed || !rankedRows || !feedRows) {
+  let rankedRows = rankedRes.data;
+  let feedRows = feedRes.data;
+
+  // Retry through the server key whenever the public read errored, returned no data,
+  // or came back completely empty. An empty result is ambiguous (RLS can silently
+  // filter every row), so it must be double-checked before telling the operator the
+  // tournament has no players.
+  const publicEmpty = (rankedRows?.length ?? 0) === 0 && (feedRows?.length ?? 0) === 0;
+
+  if (publicError || publicMissing || publicEmpty) {
     const server = await deps.readServer();
-    if (server.ok) {
-      usedServerFallback = true;
+    serverError = server.error ?? null;
+
+    if (server.ok && server.rows) {
       const rows = normalizeBoardRows(server.rows);
-      rankedRows = sortRanked(rows);
-      feedRows = sortFeed(rows);
-    } else if (publicReadFailed) {
-      throw new Error(
-        rankedRes.error?.message ??
-          feedRes.error?.message ??
-          server.error ??
-          "Could not read the leaderboard.",
-      );
+      const serverHasRows = rows.length > 0;
+      // Trust the server copy when the public read failed, or when it disagrees by
+      // actually having rows the public read could not see.
+      if (publicError || publicMissing || serverHasRows) {
+        usedServerFallback = true;
+        rankedRows = sortRanked(rows);
+        feedRows = sortFeed(rows);
+      }
     }
   }
 
-  // Sort locally as well: rankings must be correct no matter what order the API returns.
+  const ranked = sortRanked(normalizeBoardRows(rankedRows));
+  const feed = sortFeed(normalizeBoardRows(feedRows));
+  const isEmpty = ranked.length === 0 && feed.length === 0;
+
+  let diagnostic: BoardDiagnostic = null;
+  if (isEmpty) {
+    if (publicError && !usedServerFallback) diagnostic = "public-error";
+    else if (serverError) diagnostic = "server-unavailable";
+    else diagnostic = "empty";
+  }
+
+  if (publicError && !usedServerFallback && isEmpty) {
+    throw new Error(publicError);
+  }
+
   return {
-    ranked: sortRanked(normalizeBoardRows(rankedRows)),
-    feed: sortFeed(normalizeBoardRows(feedRows)),
+    ranked,
+    feed,
     usedServerFallback,
+    diagnostic,
+    publicError,
+    serverError,
   };
 }
 

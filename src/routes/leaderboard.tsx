@@ -571,11 +571,27 @@ function LiveLeaderboardPage() {
               Could not reach the temple records database. Retrying automatically…
             </p>
           ) : filteredList.length === 0 ? (
-            <p style={{ textAlign: "center", padding: 48, opacity: 0.75, fontSize: 16 }}>
-              {search
-                ? "No explorers match your search."
-                : "No expedition scores recorded yet. Enter the Tomb to claim #1!"}
-            </p>
+            <div style={{ textAlign: "center", padding: 40, opacity: 0.8, fontSize: 15 }}>
+              {search ? (
+                <p style={{ margin: 0 }}>No explorers match your search.</p>
+              ) : (
+                <>
+                  <p style={{ margin: 0, fontSize: 16 }}>
+                    No expedition scores recorded yet. Enter the Tomb to claim #1!
+                  </p>
+                  {boardData?.diagnostic === "server-unavailable" && boardData.serverError && (
+                    <p style={{ margin: "12px 0 0", color: "#ffb74d", fontSize: 13 }}>
+                      Server read unavailable: {boardData.serverError}
+                    </p>
+                  )}
+                  {boardData?.diagnostic === "public-error" && boardData.publicError && (
+                    <p style={{ margin: "12px 0 0", color: "#ff8a80", fontSize: 13 }}>
+                      Browser read failed: {boardData.publicError}
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
           ) : (
             <div style={{ overflowX: "auto" }}>
               <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 15 }}>

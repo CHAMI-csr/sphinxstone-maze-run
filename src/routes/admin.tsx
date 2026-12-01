@@ -77,6 +77,7 @@ function AdminPage() {
   );
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [recordSearch, setRecordSearch] = useState("");
+  const [serverReadIssue, setServerReadIssue] = useState<string | null>(null);
 
   const [adminMessage, setAdminMessage] = useState<{ type: "ok" | "err"; text: string } | null>(
     null,
@@ -210,12 +211,23 @@ function AdminPage() {
         .select("id, player_name, chamber, seconds, steps, mode, created_at")
         .order("created_at", { ascending: false });
 
-      if (!error && data) return data as LeaderboardEntry[];
+      // Read through the server key whenever the browser read fails *or* comes back
+      // empty: an empty result can be RLS filtering every row, not a real empty table.
+      const publicEmpty = !error && (data?.length ?? 0) === 0;
+      if (!error && data && !publicEmpty) return data as LeaderboardEntry[];
 
-      // Public key blocked (RLS) or request failed: read through the server key so the
-      // admin always sees the stored players instead of an empty archive.
       const server = await loadLeaderboardRows({ data: { limit: 800 } });
-      if (server.ok) return server.rows as LeaderboardEntry[];
+      if (server.ok) {
+        setServerReadIssue(server.unavailable ? (server.error ?? null) : null);
+        return server.rows as LeaderboardEntry[];
+      }
+
+      // Both reads failed. Show the browser rows if we have any, otherwise explain why.
+      if (!error && data) {
+        setServerReadIssue(server.error ?? null);
+        return data as LeaderboardEntry[];
+      }
+      setServerReadIssue(server.error ?? null);
       throw new Error(error?.message ?? server.error ?? "Could not read the leaderboard.");
     },
   });
@@ -1114,10 +1126,17 @@ function AdminPage() {
                 Loading temple archives…
               </p>
             ) : !scores?.length ? (
-              <p style={{ textAlign: "center", padding: 30, opacity: 0.7 }}>
-                No scores recorded in database. Scores appear here as soon as a player finishes a
-                run.
-              </p>
+              <div style={{ textAlign: "center", padding: 30, opacity: 0.75 }}>
+                <p style={{ margin: 0 }}>
+                  No scores recorded in database. Scores appear here as soon as a player finishes a
+                  run.
+                </p>
+                {serverReadIssue && (
+                  <p style={{ margin: "10px 0 0", fontSize: 12, color: "#ffb74d" }}>
+                    Server read unavailable: {serverReadIssue}
+                  </p>
+                )}
+              </div>
             ) : !visibleScores.length ? (
               <p style={{ textAlign: "center", padding: 30, opacity: 0.7 }}>
                 No stored explorer matches “{recordQuery}”.

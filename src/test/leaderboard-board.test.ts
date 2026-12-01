@@ -6,7 +6,8 @@ import {
   searchableName,
   type LeaderboardBoardRow,
 } from "@/lib/leaderboard-board";
-import { maskKey, projectRefOf } from "@/lib/leaderboard-diagnostics.functions";
+import { explainServerError, maskKey, projectRefOf } from "@/lib/leaderboard-diagnostics.functions";
+import { isUnregisteredKeyError } from "@/lib/leaderboard-client-write";
 
 const rows: LeaderboardBoardRow[] = [
   {
@@ -180,5 +181,26 @@ describe("diagnostics helpers", () => {
     expect(maskKey("eyJhbGciOi.test.sig")).toBe("legacy-jwt (19 chars)");
     expect(maskKey(undefined)).toBe("missing");
     expect(maskKey("sb_secret_abcdefgh")).not.toContain("abcdefgh");
+  });
+});
+
+describe("server key failures", () => {
+  it("recognizes a revoked/rotated Supabase key", () => {
+    expect(isUnregisteredKeyError("Unregistered API key")).toBe(true);
+    expect(isUnregisteredKeyError("Invalid API key")).toBe(true);
+    expect(isUnregisteredKeyError("permission denied")).toBe(false);
+    expect(isUnregisteredKeyError(null)).toBe(false);
+  });
+
+  it("explains the unregistered key with the action to take", () => {
+    const text = explainServerError("Unregistered API key");
+    expect(text).toMatch(/SUPABASE_SERVICE_ROLE_KEY/);
+    expect(text).toMatch(/rotated/);
+  });
+
+  it("passes other errors through unchanged", () => {
+    expect(explainServerError("permission denied for table leaderboard")).toContain(
+      "permission denied for table leaderboard",
+    );
   });
 });

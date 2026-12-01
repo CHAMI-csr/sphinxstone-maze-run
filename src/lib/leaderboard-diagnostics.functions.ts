@@ -53,6 +53,20 @@ export function maskKey(value: string | null | undefined): string {
   return `${kind} (${trimmed.length} chars)`;
 }
 
+/**
+ * Turns a Supabase/driver error into the action the operator must take. The most
+ * common one by far is a rotated or revoked secret key.
+ */
+export function explainServerError(message: string): string {
+  if (/unregistered api key|invalid api key|no api key found/i.test(message)) {
+    return `Read failed: ${message} — SUPABASE_SERVICE_ROLE_KEY does not belong to this Supabase project (it was likely rotated or copied from another project). Replace it in the deployment environment with the current service_role key.`;
+  }
+  if (/SUPABASE_URL|SUPABASE_SERVICE_ROLE_KEY|SUPABASE_SECRET_KEY/i.test(message)) {
+    return `Read failed: ${message} — add those environment variables to the deployment.`;
+  }
+  return `Read failed: ${message}`;
+}
+
 export const getLeaderboardDiagnostics = createServerFn({ method: "POST" })
   .inputValidator((d: unknown) => DiagnosticsSchema.parse(d ?? {}))
   .handler(async (): Promise<LeaderboardDiagnostics> => {
@@ -125,7 +139,7 @@ export const getLeaderboardDiagnostics = createServerFn({ method: "POST" })
             id: "server-read",
             label: "Server can read the leaderboard table",
             ok: false,
-            detail: `Read failed: ${error.message}`,
+            detail: explainServerError(error.message),
           });
         } else {
           serverRowCount = count ?? data?.length ?? 0;
@@ -144,7 +158,7 @@ export const getLeaderboardDiagnostics = createServerFn({ method: "POST" })
           id: "server-read",
           label: "Server can read the leaderboard table",
           ok: false,
-          detail: error instanceof Error ? error.message : "Read failed",
+          detail: explainServerError(error instanceof Error ? error.message : "Read failed"),
         });
       }
     } else {
@@ -177,7 +191,13 @@ export const getLeaderboardDiagnostics = createServerFn({ method: "POST" })
           label: "Browser key can read the leaderboard table",
           ok: response.ok,
           detail: response.ok
-            ? `HTTP ${response.status}${rows === null ? "" : ` · ${rows > 0 ? "rows visible" : "ZERO rows visible"}`}`
+            ? `HTTP ${response.status}${
+                rows === null
+                  ? ""
+                  : rows > 0
+                    ? " · rows visible"
+                    : " · ZERO rows visible (read policy filters every row, or the table is empty)"
+              }`
             : `HTTP ${response.status} · ${body.slice(0, 160)}`,
         });
       } catch (error) {

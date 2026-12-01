@@ -20,6 +20,11 @@ import { supabase } from "@/lib/supabase";
 import { sound } from "./audio";
 import { getGameSettings } from "./settings";
 import { submitPlayerScore } from "@/lib/leaderboard-submit.functions";
+import {
+  isNameTakenWithPublicKey,
+  isUnregisteredKeyError,
+  writeScoreWithPublicKey,
+} from "@/lib/leaderboard-client-write";
 
 const MOVE_SPEED = 12;
 const TURN_SPEED = 10;
@@ -2447,7 +2452,7 @@ export function MazeGame() {
   }, [started, paused, wonChamber, gameOver, showTournament, level, adminSettings]);
 
   const submitScore = useMutation<
-    { improved: boolean },
+    { improved: boolean; viaPublicKey?: boolean },
     Error,
     { chamberCount: number; timeSeconds: number; stepCount: number; retryExisting: boolean }
   >({
@@ -2463,17 +2468,35 @@ export function MazeGame() {
       retryExisting: boolean;
     }) => {
       const finalName = name.trim().slice(0, 24) || "Unknown Explorer";
-      const result = await submitPlayerScore({
-        data: {
-          playerName: finalName,
-          chamber: chamberCount,
-          seconds: Math.max(1, timeSeconds),
-          steps: Math.max(1, stepCount),
-          retryExisting,
-        },
-      });
-      if (!result.ok) throw new Error("The expedition score could not be saved.");
-      return { improved: result.improved };
+      const payload = {
+        playerName: finalName,
+        chamber: chamberCount,
+        seconds: Math.max(1, timeSeconds),
+        steps: Math.max(1, stepCount),
+        retryExisting,
+      };
+
+      let serverError: string | null = null;
+      try {
+        const result = await submitPlayerScore({ data: payload });
+        if (result.ok) return { improved: result.improved };
+        serverError = "The server rejected the score.";
+      } catch (error) {
+        serverError = error instanceof Error ? error.message : String(error);
+      }
+
+      // A missing/revoked secret key breaks every server function. The public key can
+      // still insert under the leaderboard's insert policy, so fall back rather than
+      // losing the run entirely.
+      if (isUnregisteredKeyError(serverError) || /server/i.test(serverError ?? "")) {
+        const fallback = await writeScoreWithPublicKey(payload);
+        if (fallback.ok) return { improved: fallback.improved, viaPublicKey: true };
+        throw new Error(
+          fallback.error ?? serverError ?? "The expedition score could not be saved.",
+        );
+      }
+
+      throw new Error(serverError ?? "The expedition score could not be saved.");
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["tournament_leaderboard"] });
@@ -2876,8 +2899,17 @@ export function MazeGame() {
       }
     } catch (error) {
       console.error("Failed to check leaderboard username", error);
-      setNameError("Could not reach the leaderboard. Check your connection and try again.");
-      return;
+      // The public read can be blocked even though inserts are allowed; ask the same
+      // public key through a direct query before refusing the player.
+      const fallback = await isNameTakenWithPublicKey(cleanName).catch(() => null);
+      if (fallback?.taken) {
+        setNameError("Username already used. Choose another name or use Try Again.");
+        return;
+      }
+      if (!fallback || fallback.error) {
+        setNameError("Could not reach the leaderboard. Check your connection and try again.");
+        return;
+      }
     } finally {
       setCheckingName(false);
     }
@@ -3972,6 +4004,12 @@ export function MazeGame() {
                 {submitScore.data?.improved
                   ? "Your best tournament record has been saved in the Hall of Pharaohs."
                   : "Your previous best tournament record remains in the Hall of Pharaohs."}
+              </p>
+            )}
+            {submitScore.isSuccess && submitScore.data?.viaPublicKey && (
+              <p style={{ color: "#ffb74d", fontSize: 12 }}>
+                Saved with the public key — the server&apos;s Supabase secret key is not valid, so
+                score submission is running in fallback mode.
               </p>
             )}
             {submitScore.isError && (

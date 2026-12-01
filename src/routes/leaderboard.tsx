@@ -3,6 +3,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "re
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/lib/supabase";
 import { loadLeaderboardRows } from "@/lib/leaderboard-read.functions";
+import { getLeaderboardDiagnostics } from "@/lib/leaderboard-diagnostics.functions";
 import {
   loadBoard,
   matchesNameSearch,
@@ -49,11 +50,107 @@ function fmtDuration(seconds: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+function DiagnosticsPanel({
+  query,
+}: {
+  query: {
+    isFetching: boolean;
+    isError: boolean;
+    data?: Awaited<ReturnType<typeof getLeaderboardDiagnostics>> | undefined;
+    error: unknown;
+    refetch: () => void;
+  };
+}) {
+  // Diagnostics live behind a server function; if even that cannot run, say so.
+  if (query.isError && !query.data) {
+    return (
+      <div
+        style={{
+          marginTop: 16,
+          textAlign: "left",
+          border: "1px solid rgba(255,82,82,0.5)",
+          background: "rgba(255,82,82,0.08)",
+          padding: "12px 14px",
+          borderRadius: 6,
+          fontSize: 12,
+        }}
+      >
+        Connection check could not run
+        {query.error instanceof Error ? `: ${query.error.message}` : "."} The server functions are
+        not responding, so this deployment cannot read the leaderboard at all.
+      </div>
+    );
+  }
+
+  return (
+    <div
+      style={{
+        marginTop: 16,
+        textAlign: "left",
+        border: "1px solid rgba(242,193,78,0.35)",
+        background: "rgba(0,0,0,0.3)",
+        padding: "14px 16px",
+        borderRadius: 6,
+        fontSize: 12,
+        lineHeight: 1.6,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          gap: 12,
+          alignItems: "center",
+          marginBottom: 10,
+        }}
+      >
+        <strong style={{ color: gold, letterSpacing: 1 }}>CONNECTION CHECK</strong>
+        <button
+          onClick={() => query.refetch()}
+          style={{
+            background: "transparent",
+            border: "1px solid rgba(242,193,78,0.4)",
+            color: gold,
+            borderRadius: 4,
+            padding: "4px 10px",
+            cursor: "pointer",
+            fontFamily: "inherit",
+            fontSize: 11,
+          }}
+        >
+          {query.isFetching ? "checking…" : "re-run"}
+        </button>
+      </div>
+      {!query.data ? (
+        <div style={{ opacity: 0.75 }}>{query.isFetching ? "Checking…" : "No result"}</div>
+      ) : (
+        <ul style={{ margin: 0, paddingLeft: 18 }}>
+          {query.data.checks.map((check) => (
+            <li key={check.id} style={{ marginBottom: 6 }}>
+              <span style={{ color: check.ok ? "#81c784" : "#ff8a80" }}>
+                {check.ok ? "✔" : "✘"} {check.label}
+              </span>
+              <div style={{ opacity: 0.75 }}>{check.detail}</div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {query.data && query.data.serverRowCount === 0 && (
+        <p style={{ margin: "10px 0 0", color: "#ffb74d" }}>
+          Both keys reach the same project, but the table is genuinely empty — the score is not
+          being written when a run ends.
+        </p>
+      )}
+    </div>
+  );
+}
+
 function LiveLeaderboardPage() {
   const qc = useQueryClient();
   const channelId = useId();
   const [viewMode, setViewMode] = useState<"rankings" | "feed">("rankings");
   const [search, setSearch] = useState("");
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [realtimeStatus, setRealtimeStatus] = useState<"connecting" | "live" | "polling">(
@@ -127,6 +224,14 @@ function LiveLeaderboardPage() {
         readServer: () => loadLeaderboardRows({ data: { limit: 500 } }),
       });
     },
+  });
+
+  const diagnostics = useQuery({
+    queryKey: ["leaderboard_diagnostics"],
+    enabled: showDiagnostics,
+    retry: 0,
+    staleTime: 0,
+    queryFn: () => getLeaderboardDiagnostics({ data: {} }),
   });
 
   const lastUpdated = dataUpdatedAt > 0 ? new Date(dataUpdatedAt) : null;
@@ -571,11 +676,45 @@ function LiveLeaderboardPage() {
               Could not reach the temple records database. Retrying automatically…
             </p>
           ) : filteredList.length === 0 ? (
-            <p style={{ textAlign: "center", padding: 48, opacity: 0.75, fontSize: 16 }}>
-              {search
-                ? "No explorers match your search."
-                : "No expedition scores recorded yet. Enter the Tomb to claim #1!"}
-            </p>
+            <div style={{ textAlign: "center", padding: 40, opacity: 0.8, fontSize: 15 }}>
+              {search ? (
+                <p style={{ margin: 0 }}>No explorers match your search.</p>
+              ) : (
+                <>
+                  <p style={{ margin: 0, fontSize: 16 }}>
+                    No expedition scores recorded yet. Enter the Tomb to claim #1!
+                  </p>
+                  {boardData?.diagnostic === "server-unavailable" && boardData.serverError && (
+                    <p style={{ margin: "12px 0 0", color: "#ffb74d", fontSize: 13 }}>
+                      Server read unavailable: {boardData.serverError}
+                    </p>
+                  )}
+                  {boardData?.diagnostic === "public-error" && boardData.publicError && (
+                    <p style={{ margin: "12px 0 0", color: "#ff8a80", fontSize: 13 }}>
+                      Browser read failed: {boardData.publicError}
+                    </p>
+                  )}
+                  <button
+                    onClick={() => setShowDiagnostics((value) => !value)}
+                    style={{
+                      marginTop: 18,
+                      background: "transparent",
+                      border: "1px solid rgba(242,193,78,0.5)",
+                      color: gold,
+                      padding: "8px 14px",
+                      borderRadius: 6,
+                      cursor: "pointer",
+                      fontFamily: "inherit",
+                      fontSize: 12,
+                      fontWeight: "bold",
+                    }}
+                  >
+                    {showDiagnostics ? "Hide connection check" : "🔍 Run connection check"}
+                  </button>
+                  {showDiagnostics && <DiagnosticsPanel query={diagnostics} />}
+                </>
+              )}
+            </div>
           ) : (
             <div style={{ overflowX: "auto" }}>
               <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 15 }}>

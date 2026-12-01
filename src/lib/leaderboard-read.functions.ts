@@ -15,17 +15,28 @@ export interface LeaderboardRow {
   created_at: string;
 }
 
+export interface LeaderboardReadResult {
+  ok: boolean;
+  rows: LeaderboardRow[];
+  error?: string;
+  /** True when the server key is not configured, so the read could not be attempted. */
+  unavailable?: boolean;
+}
+
+function isMissingConfig(message: string): boolean {
+  return /SUPABASE_URL|SUPABASE_SERVICE_ROLE_KEY|SUPABASE_SECRET_KEY/.test(message);
+}
+
 /**
  * Reads stored leaderboard rows with the server-only Supabase key.
  *
- * The browser client uses the public (anon/publishable) role, which may be denied
- * SELECT on `leaderboard` by Row Level Security. When that happens the dashboards
- * used to render "no scores recorded yet" even though the rows exist. This
- * server function is the fallback read path so operators always see the real data.
+ * Used as the second opinion for both dashboards: the browser (anon) client can be
+ * blocked or silently filtered by Row Level Security, which previously made the
+ * dashboards claim "no scores recorded yet" while scores existed.
  */
 export const loadLeaderboardRows = createServerFn({ method: "POST" })
   .inputValidator((d: unknown) => ReadSchema.parse(d))
-  .handler(async ({ data }): Promise<{ ok: boolean; rows: LeaderboardRow[]; error?: string }> => {
+  .handler(async ({ data }): Promise<LeaderboardReadResult> => {
     try {
       const { supabaseAdmin } = await import("@/lib/supabase-admin.server");
       const { data: rows, error } = await supabaseAdmin
@@ -37,10 +48,7 @@ export const loadLeaderboardRows = createServerFn({ method: "POST" })
       if (error) return { ok: false, rows: [], error: error.message };
       return { ok: true, rows: (rows ?? []) as LeaderboardRow[] };
     } catch (error) {
-      return {
-        ok: false,
-        rows: [],
-        error: error instanceof Error ? error.message : "Leaderboard read failed",
-      };
+      const message = error instanceof Error ? error.message : "Leaderboard read failed";
+      return { ok: false, rows: [], error: message, unavailable: isMissingConfig(message) };
     }
   });

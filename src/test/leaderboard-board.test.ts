@@ -6,6 +6,7 @@ import {
   searchableName,
   type LeaderboardBoardRow,
 } from "@/lib/leaderboard-board";
+import { maskKey, projectRefOf } from "@/lib/leaderboard-diagnostics.functions";
 
 const rows: LeaderboardBoardRow[] = [
   {
@@ -162,5 +163,22 @@ describe("explorer search", () => {
 
   it("normalizes names for duplicate detection", () => {
     expect(normalizeName("  Sphinx   Stone ")).toBe("sphinx stone");
+  });
+});
+
+describe("diagnostics helpers", () => {
+  it("extracts the Supabase project ref from a URL", () => {
+    expect(projectRefOf("https://jesntvyjdgjgcdhaywnk.supabase.co")).toBe("jesntvyjdgjgcdhaywnk");
+    expect(projectRefOf("https://abcdefghij.supabase.co/")).toBe("abcdefghij");
+    expect(projectRefOf(null)).toBeNull();
+    expect(projectRefOf("not a url")).toBeNull();
+  });
+
+  it("masks keys by type without leaking the value", () => {
+    expect(maskKey("sb_secret_abcdefgh")).toBe("secret (18 chars)");
+    expect(maskKey("sb_publishable_abc")).toBe("publishable (18 chars)");
+    expect(maskKey("eyJhbGciOi.test.sig")).toBe("legacy-jwt (19 chars)");
+    expect(maskKey(undefined)).toBe("missing");
+    expect(maskKey("sb_secret_abcdefgh")).not.toContain("abcdefgh");
   });
 });

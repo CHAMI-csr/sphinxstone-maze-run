@@ -226,7 +226,9 @@ The server-side username check currently compares the entered name exactly in th
 
 Settings are saved in the current browser's `localStorage` under `egypt_admin_settings`. `allowTryAgain` defaults to `false`. When an admin is online, the setting is sent through the `game-admin-controls` Supabase Presence/Broadcast channel and applies to active players, including players already at Game Over. This broadcast is live state; it is not a shared database settings table.
 
-Admin credential validation is a server function using `ADMIN_USERNAME` and `ADMIN_PASSWORD`. The current UI stores the entered username/password in tab-scoped `sessionStorage` until logout or tab close. For production hardening, replace the custom credential/session flow with a secure server-managed session and avoid retaining the password in browser storage.
+Admin credential validation is a server function using `ADMIN_USERNAME` and `ADMIN_PASSWORD`. Credentials live only in React state for the open page: nothing is written to `localStorage`, `sessionStorage` or cookies, and reloading `/admin` asks for the login again. Older builds wrote `pharaoh_admin_auth`, `pharaoh_admin_user` and `pharaoh_admin_pass` to `sessionStorage`; those keys are deleted on page load and on logout so no username or password remains stored in the browser. For production hardening, replace this custom credential flow with a secure server-managed session.
+
+Dashboard reads (`/admin` and `/leaderboard`) first query with the public browser key. If Row Level Security denies that SELECT, both pages fall back to the server read function `loadLeaderboardRows` in `src/lib/leaderboard-read.functions.ts`, so stored players are never reported as an empty board; the `/leaderboard` header then shows a `SERVER READ` badge. Ranking order is applied client-side after every read, and odd stored values (blank names, non-numeric numbers) are normalized instead of dropping rows. Search matches every query word against the explorer name, is case-insensitive and punctuation-insensitive (`Sphinx_Stone` matches `sphinx stone`), and exists on both dashboards. Dashboard board logic is unit tested in `src/test/leaderboard-board.test.ts`.
 
 Admin delete/clear operations try server functions using a server-only Supabase admin key and may fall back to direct client operations if database permissions allow them. Correct server secrets and Supabase policies are required for consistent privileged writes.
 
@@ -299,5 +301,5 @@ Main tests are `src/test/maze.test.ts` for maze/path/trap behavior and `src/test
 - Live spectator state depends on Supabase Broadcast and a player tab continuing to publish while the game is active; it is not a historical recording.
 - Leaderboard display caps fetched rows (up to 500 in the modal and 500 ranked/200 feed rows on the dashboard, then the UI limits the visible list). Very old records beyond those query caps may not appear in a view.
 - Server database actions require correct server environment variables and database policies. Client fallback delete/clear behavior depends on the permissions assigned to the public key.
-- The custom admin login/session implementation should be hardened before using it as a high-security administrative system.
+- The custom admin login uses an in-memory session only; it should still be replaced with a server-managed session before being used as a high-security administrative system.
 

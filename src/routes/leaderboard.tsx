@@ -2,6 +2,13 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/lib/supabase";
+import { loadLeaderboardRows } from "@/lib/leaderboard-read.functions";
+import {
+  loadBoard,
+  matchesNameSearch,
+  normalizeName,
+  searchableName,
+} from "@/lib/leaderboard-board";
 import { toRoman } from "@/game/maze";
 
 export const Route = createFileRoute("/leaderboard")({
@@ -35,24 +42,6 @@ const panel: React.CSSProperties = {
   boxShadow: "0 10px 36px rgba(0,0,0,0.65)",
   borderRadius: 10,
 };
-
-function isBadWord(str: string): boolean {
-  const normalized = str.toLowerCase().replace(/[^a-z0-9]/g, "");
-  const slurs = [
-    "ponnaya",
-    "hutta",
-    "pakaya",
-    "kariyo",
-    "pkay",
-    "fucker",
-    "bitch",
-    "whore",
-    "cunt",
-    "nigger",
-    "dick",
-  ];
-  return slurs.some((bad) => normalized.includes(bad));
-}
 
 function fmtDuration(seconds: number): string {
   const m = Math.floor(seconds / 60);
@@ -113,30 +102,30 @@ function LiveLeaderboardPage() {
     retry: 2,
     placeholderData: (prev) => prev,
     queryFn: async () => {
-      const [rankedRes, feedRes] = await Promise.all([
-        supabase
-          .from("leaderboard")
-          .select("id, player_name, chamber, seconds, steps, mode, created_at")
-          .order("chamber", { ascending: false })
-          .order("seconds", { ascending: true })
-          .order("steps", { ascending: true })
-          .limit(500),
-        supabase
-          .from("leaderboard")
-          .select("id, player_name, chamber, seconds, steps, mode, created_at")
-          .order("created_at", { ascending: false })
-          .limit(200),
-      ]);
-      if (rankedRes.error) throw rankedRes.error;
-      if (feedRes.error) throw feedRes.error;
-
-      const cleanRanked = (rankedRes.data as LeaderboardEntry[]).filter(
-        (r) => r.player_name && !isBadWord(r.player_name),
-      );
-      const cleanFeed = (feedRes.data as LeaderboardEntry[]).filter(
-        (r) => r.player_name && !isBadWord(r.player_name),
-      );
-      return { ranked: cleanRanked, feed: cleanFeed };
+      const selectColumns = "id, player_name, chamber, seconds, steps, mode, created_at";
+      return loadBoard({
+        readRanked: async () =>
+          (await supabase
+            .from("leaderboard")
+            .select(selectColumns)
+            .order("chamber", { ascending: false })
+            .order("seconds", { ascending: true })
+            .order("steps", { ascending: true })
+            .limit(500)) as unknown as {
+            data: LeaderboardEntry[] | null;
+            error: { message: string } | null;
+          },
+        readFeed: async () =>
+          (await supabase
+            .from("leaderboard")
+            .select(selectColumns)
+            .order("created_at", { ascending: false })
+            .limit(200)) as unknown as {
+            data: LeaderboardEntry[] | null;
+            error: { message: string } | null;
+          },
+        readServer: () => loadLeaderboardRows({ data: { limit: 500 } }),
+      });
     },
   });
 
@@ -146,7 +135,7 @@ function LiveLeaderboardPage() {
     if (!boardData?.ranked) return [];
     const map = new Map<string, LeaderboardEntry>();
     for (const row of boardData.ranked) {
-      const key = row.player_name.trim().toLowerCase();
+      const key = normalizeName(row.player_name) || row.id;
       const existing = map.get(key);
       if (
         !existing ||
@@ -168,9 +157,8 @@ function LiveLeaderboardPage() {
 
   const filteredList = useMemo(() => {
     const base = viewMode === "rankings" ? uniqueRankings : (boardData?.feed ?? []);
-    const q = search.trim().toLowerCase();
-    if (!q) return base;
-    return base.filter((r) => r.player_name.toLowerCase().includes(q));
+    if (!searchableName(search)) return base;
+    return base.filter((r) => matchesNameSearch(r.player_name, search));
   }, [viewMode, uniqueRankings, boardData, search]);
 
   useLayoutEffect(() => {
@@ -288,6 +276,20 @@ function LiveLeaderboardPage() {
                   ? `Updated ${lastUpdated.toLocaleTimeString()}`
                   : "Connecting…"}
             </span>
+            {boardData?.usedServerFallback && (
+              <span
+                title="The public browser key cannot read the leaderboard table. Rows are being read through the server key instead."
+                style={{
+                  fontSize: 11,
+                  color: "#ffb74d",
+                  border: "1px solid rgba(255,183,77,0.5)",
+                  borderRadius: 4,
+                  padding: "3px 8px",
+                }}
+              >
+                ● SERVER READ
+              </span>
+            )}
             <button
               onClick={() => setAutoRefresh((v) => !v)}
               style={{
@@ -512,22 +514,52 @@ function LiveLeaderboardPage() {
               </button>
             </div>
 
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search explorer name…"
-              style={{
-                background: "rgba(12,6,2,0.85)",
-                border: "1px solid rgba(242,193,78,0.45)",
-                color: "#f6e3b4",
-                padding: "9px 14px",
-                borderRadius: 6,
-                width: "min(280px, 100%)",
-                fontFamily: "inherit",
-                fontSize: 14,
-              }}
-            />
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setSearch("");
+                }}
+                placeholder="Search explorer name…"
+                aria-label="Search explorer name"
+                style={{
+                  background: "rgba(12,6,2,0.85)",
+                  border: "1px solid rgba(242,193,78,0.45)",
+                  color: "#f6e3b4",
+                  padding: "9px 14px",
+                  borderRadius: 6,
+                  width: "min(280px, 100%)",
+                  fontFamily: "inherit",
+                  fontSize: 14,
+                }}
+              />
+              {search && (
+                <>
+                  <span style={{ fontSize: 12, opacity: 0.75, color: gold }}>
+                    {filteredList.length} match{filteredList.length === 1 ? "" : "es"}
+                  </span>
+                  <button
+                    onClick={() => setSearch("")}
+                    aria-label="Clear search"
+                    style={{
+                      background: "transparent",
+                      border: "1px solid rgba(242,193,78,0.45)",
+                      color: gold,
+                      padding: "8px 12px",
+                      borderRadius: 6,
+                      cursor: "pointer",
+                      fontFamily: "inherit",
+                      fontSize: 12,
+                      fontWeight: "bold",
+                    }}
+                  >
+                    ✕ Clear
+                  </button>
+                </>
+              )}
+            </div>
           </div>
 
           {isLoading && !boardData ? (
@@ -581,8 +613,8 @@ function LiveLeaderboardPage() {
                         : `${idx + 1}`;
                     return (
                       <tr
-                        key={row.id}
-                        data-player-key={row.player_name.trim().toLowerCase()}
+                        key={`${viewMode}-${row.id}`}
+                        data-player-key={normalizeName(row.player_name) || row.id}
                         style={{
                           borderBottom: "1px solid rgba(242,193,78,0.14)",
                           background:

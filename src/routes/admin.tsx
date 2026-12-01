@@ -17,6 +17,8 @@ import {
   adminDeleteLeaderboardEntry,
   adminVerifyLogin,
 } from "@/lib/leaderboard-admin.functions";
+import { loadLeaderboardRows } from "@/lib/leaderboard-read.functions";
+import { matchesNameSearch } from "@/lib/leaderboard-board";
 
 export const Route = createFileRoute("/admin")({
   ssr: false,
@@ -55,18 +57,11 @@ function AdminPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
 
-  const [username, setUsername] = useState(() =>
-    typeof window !== "undefined" ? sessionStorage.getItem("pharaoh_admin_user") || "" : "",
-  );
-  const [password, setPassword] = useState(() =>
-    typeof window !== "undefined" ? sessionStorage.getItem("pharaoh_admin_pass") || "" : "",
-  );
-  const [isAuthenticated, setIsAuthenticated] = useState(() => {
-    if (typeof window !== "undefined") {
-      return sessionStorage.getItem("pharaoh_admin_auth") === "true";
-    }
-    return false;
-  });
+  // Credentials stay in memory for this page only. Nothing is written to
+  // localStorage/sessionStorage/cookies, and a refresh always asks to sign in again.
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [loginError, setLoginError] = useState("");
   const [loginLoading, setLoginLoading] = useState(false);
 
@@ -81,6 +76,7 @@ function AdminPage() {
     "connecting",
   );
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [recordSearch, setRecordSearch] = useState("");
 
   const [adminMessage, setAdminMessage] = useState<{ type: "ok" | "err"; text: string } | null>(
     null,
@@ -89,6 +85,19 @@ function AdminPage() {
   const [confirmText, setConfirmText] = useState("");
 
   const adminChannelId = useId();
+
+  // Older builds saved the admin username/password in the browser. Remove any leftovers.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    for (const key of ["pharaoh_admin_auth", "pharaoh_admin_user", "pharaoh_admin_pass"]) {
+      try {
+        sessionStorage.removeItem(key);
+        localStorage.removeItem(key);
+      } catch {
+        // Storage may be unavailable; nothing to clean up.
+      }
+    }
+  }, []);
 
   // Auto-dismiss admin messages after 5 seconds
   useEffect(() => {
@@ -200,21 +209,18 @@ function AdminPage() {
         .from("leaderboard")
         .select("id, player_name, chamber, seconds, steps, mode, created_at")
         .order("created_at", { ascending: false });
-      if (error) throw error;
-      return data as LeaderboardEntry[];
+
+      if (!error && data) return data as LeaderboardEntry[];
+
+      // Public key blocked (RLS) or request failed: read through the server key so the
+      // admin always sees the stored players instead of an empty archive.
+      const server = await loadLeaderboardRows({ data: { limit: 800 } });
+      if (server.ok) return server.rows as LeaderboardEntry[];
+      throw new Error(error?.message ?? server.error ?? "Could not read the leaderboard.");
     },
   });
 
-  const getCreds = () => ({
-    username:
-      username ||
-      (typeof window !== "undefined"
-        ? sessionStorage.getItem("pharaoh_admin_user") || "Admin"
-        : "Admin"),
-    password:
-      password ||
-      (typeof window !== "undefined" ? sessionStorage.getItem("pharaoh_admin_pass") || "" : ""),
-  });
+  const getCreds = () => ({ username, password });
 
   // Delete single entry — tries server fn first (needs SERVICE_ROLE_KEY), falls back to direct client
   const deleteMutation = useMutation({
@@ -316,9 +322,7 @@ function AdminPage() {
     try {
       const res = await adminVerifyLogin({ data: { username, password } });
       if (res.ok) {
-        sessionStorage.setItem("pharaoh_admin_auth", "true");
-        sessionStorage.setItem("pharaoh_admin_user", username);
-        sessionStorage.setItem("pharaoh_admin_pass", password);
+        // Keep the session in memory only — no credential is stored in the browser.
         setIsAuthenticated(true);
       } else {
         setLoginError(res.error);
@@ -333,10 +337,21 @@ function AdminPage() {
   };
 
   const handleLogout = () => {
-    sessionStorage.removeItem("pharaoh_admin_auth");
-    sessionStorage.removeItem("pharaoh_admin_user");
-    sessionStorage.removeItem("pharaoh_admin_pass");
     setIsAuthenticated(false);
+    setUsername("");
+    setPassword("");
+    setLoginError("");
+    // Clear credentials left behind by older builds of this page.
+    if (typeof window !== "undefined") {
+      for (const key of ["pharaoh_admin_auth", "pharaoh_admin_user", "pharaoh_admin_pass"]) {
+        try {
+          sessionStorage.removeItem(key);
+          localStorage.removeItem(key);
+        } catch {
+          // Storage may be unavailable; nothing else to clean up.
+        }
+      }
+    }
   };
 
   const handleSaveSettings = () => {
@@ -363,6 +378,11 @@ function AdminPage() {
     setSaveSuccess(true);
     setTimeout(() => setSaveSuccess(false), 2500);
   };
+
+  const recordQuery = recordSearch.trim();
+  const visibleScores = (scores ?? []).filter((row) =>
+    matchesNameSearch(row.player_name, recordQuery),
+  );
 
   const activeLivePlayers = livePlayers.filter((player) => Date.now() - player.sentAt < 3000);
   const viewingPlayer =
@@ -403,7 +423,11 @@ function AdminPage() {
             ENTER ADMIN CREDENTIALS TO ACCESS TOMB CONTROLS
           </p>
 
-          <form onSubmit={handleLogin} style={{ display: "grid", gap: 14, textAlign: "left" }}>
+          <form
+            onSubmit={handleLogin}
+            autoComplete="off"
+            style={{ display: "grid", gap: 14, textAlign: "left" }}
+          >
             <div>
               <label
                 style={{
@@ -418,9 +442,11 @@ function AdminPage() {
               </label>
               <input
                 type="text"
+                name="tomb-admin-user"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="Admin"
+                autoComplete="off"
                 required
                 style={{
                   ...panel,
@@ -447,9 +473,11 @@ function AdminPage() {
               </label>
               <input
                 type="password"
+                name="tomb-admin-pass"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••••••"
+                autoComplete="new-password"
                 required
                 style={{
                   ...panel,
@@ -475,7 +503,11 @@ function AdminPage() {
             </button>
           </form>
 
-          <div style={{ marginTop: 20, display: "flex", justifyContent: "center", gap: 16 }}>
+          <p style={{ marginTop: 16, fontSize: 11, opacity: 0.6, lineHeight: 1.5 }}>
+            Credentials are checked on the server and are never stored in this browser.
+          </p>
+
+          <div style={{ marginTop: 12, display: "flex", justifyContent: "center", gap: 16 }}>
             <button
               onClick={() => navigate({ to: "/" })}
               style={{
@@ -970,6 +1002,9 @@ function AdminPage() {
                 <div style={{ fontSize: 12, opacity: 0.8, marginTop: 4 }}>
                   <span style={{ color: "#4caf50" }}>● LIVE SYNC</span> · Auto-refreshing every 4s ·{" "}
                   {scores?.length ?? 0} total records
+                  {recordQuery
+                    ? ` · ${visibleScores.length} matching “${recordSearch.trim()}”`
+                    : ""}
                 </div>
               </div>
               <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
@@ -1031,10 +1066,48 @@ function AdminPage() {
               </div>
             )}
 
-            <p style={{ opacity: 0.8, fontSize: 13, marginBottom: 16 }}>
+            <p style={{ opacity: 0.8, fontSize: 13, marginBottom: 12 }}>
               Delete individual spam scores or wipe the entire tournament leaderboard for a fresh
               event/round.
             </p>
+
+            <div
+              style={{
+                display: "flex",
+                gap: 10,
+                alignItems: "center",
+                flexWrap: "wrap",
+                marginBottom: 16,
+              }}
+            >
+              <input
+                type="search"
+                value={recordSearch}
+                onChange={(e) => setRecordSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setRecordSearch("");
+                }}
+                placeholder="Search stored explorer name…"
+                aria-label="Search stored explorer name"
+                style={{
+                  ...panel,
+                  padding: "9px 12px",
+                  color: "#f6e3b4",
+                  fontFamily: "inherit",
+                  fontSize: 14,
+                  width: "min(320px, 100%)",
+                  boxSizing: "border-box",
+                }}
+              />
+              {recordSearch && (
+                <button
+                  style={{ ...btn, padding: "8px 12px", fontSize: 12 }}
+                  onClick={() => setRecordSearch("")}
+                >
+                  ✕ Clear search
+                </button>
+              )}
+            </div>
 
             {isLoading ? (
               <p style={{ textAlign: "center", padding: 30, color: gold }}>
@@ -1042,7 +1115,12 @@ function AdminPage() {
               </p>
             ) : !scores?.length ? (
               <p style={{ textAlign: "center", padding: 30, opacity: 0.7 }}>
-                No scores recorded in database.
+                No scores recorded in database. Scores appear here as soon as a player finishes a
+                run.
+              </p>
+            ) : !visibleScores.length ? (
+              <p style={{ textAlign: "center", padding: 30, opacity: 0.7 }}>
+                No stored explorer matches “{recordQuery}”.
               </p>
             ) : (
               <div style={{ overflowX: "auto" }}>
@@ -1064,7 +1142,7 @@ function AdminPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {scores.map((row) => (
+                    {visibleScores.map((row) => (
                       <tr key={row.id} style={{ borderBottom: "1px solid rgba(242,193,78,0.15)" }}>
                         <td style={{ padding: 10, fontWeight: "bold" }}>{row.player_name}</td>
                         <td style={{ padding: 10, textAlign: "center", color: gold }}>
